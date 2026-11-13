@@ -268,38 +268,36 @@ export default Plugin.define({
       }
     })
 
+    function formatTaskName(task?: string, maxLen = 22): string {
+      if (!task) return ""
+      const singleLine = task.replace(/\s+/g, " ").trim()
+      if (singleLine.length <= maxLen) return singleLine
+      return `${singleLine.slice(0, Math.max(0, maxLen - 3))}...`
+    }
+
     function renderStatusRow(entry: FlareEntry, includeName: boolean) {
       const status = entry.status || "idle"
-      const label = entry.task ? (includeName ? `${entry.name} — ${entry.task}` : entry.task) : (includeName ? entry.name : "")
+      const upperName = entry.name.toUpperCase()
+      const taskText = formatTaskName(entry.task)
+      const label = taskText ? (includeName ? `${upperName} - ${taskText}` : taskText) : (includeName ? upperName : "")
 
-      if (status === "running") {
-        return (
-          <box flexDirection="row">
-            <text fg="yellow" bold>{blinkOn() ? "● " : "  "}</text>
-            {label ? <text fg="#a0a0a0">{label}</text> : null}
-          </box>
-        )
-      }
-      if (status === "completed") {
-        return (
-          <box flexDirection="row">
-            <text fg="green" bold>● </text>
-            {label ? <text fg="#808080">{label}</text> : null}
-          </box>
-        )
-      }
-      if (status === "interrupted") {
-        return (
-          <box flexDirection="row">
-            <text fg="red" bold>● </text>
-            {label ? <text fg="#808080">{label}</text> : null}
-          </box>
-        )
-      }
+      const dotColor =
+        status === "running" ? "yellow" :
+        status === "completed" ? "green" :
+        status === "interrupted" ? "red" :
+        "#606060"
+
+      const textColor =
+        status === "running" ? "#a0a0a0" :
+        status === "completed" || status === "interrupted" ? "#808080" :
+        "#606060"
+
+      const dot = status === "running" ? (blinkOn() ? "● " : "  ") : "● "
+
       return (
         <box flexDirection="row">
-          <text fg="#606060">● </text>
-          {label ? <text fg="#606060">{label}</text> : null}
+          <text fg={dotColor} bold={status !== "idle"}>{dot}</text>
+          {label ? <text fg={textColor}>{label}</text> : null}
         </box>
       )
     }
