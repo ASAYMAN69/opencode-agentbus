@@ -1,35 +1,73 @@
-# AgentBus: Monorepo/Multi-Repo Delegation Plan (pending approval)
+# AgentBus: Cross-Harness Plan (OpenCode ↔ AGY)
 
-## Repo-type detection (main agent, before delegating)
-- If project has >1 `.git` OR top-level looks like frontend/backend/admin → MULTI-REPO.
-- If project has 1 `.git` and base contains src/lib/etc → MONOREPO.
-- If ambiguous → ask the user.
+## Goal
+Make AgentBus harness-agnostic so an **OpenCode** MAIN agent can launch/orchestrate **AGY** sub-agents and vice versa, with identical `agentbus` tool contracts, `~/.agents/.agentbus/` state (`map.json` + `<mainId>/flare.json`), and real-time status updates.
 
-## MULTI-REPO flow
-- One agent per repo. Each repo keeps its own AGENTS/ directory (TASKS, COMPLETIONS, CONTEXT).
-- Task files: `<repo>/AGENTS/TASKS/<agent>-<slug>.md`.
-- Agent works in its repo on a new branch, pushes branch, opens PR. Main reviews/merges.
+---
 
-## MONOREPO flow (ask user approval first)
-1. Prep: ensure `abcd` has git origin and latest is pushed.
-2. Copy secrets to all replicas.
-3. For N writer agents: create `abcd-<agent>/` dirs, each `git clone` of the repo.
-   Each clone has its own `.git` (full isolation). Base `abcd/` loses `.git` (codebase gone; only coordinator space remains).
-4. Delegate: task files go in `abcd-<agent>/AGENTS/TASKS/<agent>-<slug>.md`.
-   Each agent works in its clone on a new branch (never master), pushes branch, opens PR.
-5. Review/merge: main agent reviews PRs + CI, merges passing to master/main.
-6. Sync: pull latest master into each clone after merges.
+## Architecture: Shared `agentbus` MCP Server + Runtime Drivers
 
-## Agent obligations
-- Use abgit for all git ops (runs in agent's own clone cwd).
-- Never commit/push to master directly; branch → commit → push branch → PR.
-- Write summary (incl. PR URL/branch) to designated completion file.
-- Read context files only when main agent explicitly says so.
+```text
+  OpenCode (MAIN) ──┐                               ┌──► OpenCode Driver (OpenCode HTTP/SDK API)
+                    ├──► Shared agentbus MCP ───────┤
+  AGY (MAIN) ───────┘    (map.json + flare.json)    └──► AGY Driver (google-antigravity SDK / agy)
+```
 
-## Main agent obligations
-- Detect repo type; ask if ambiguous.
-- For monorepo, propose plan and wait for user approval before cloning.
-- Stay in base dir (coordinator space) for orchestration.
+### 1. Shared State (`~/.agents/.agentbus/`)
+- `map.json`:
+  ```json
+  [
+    {
+      "workingDirectory": "/path/to/project",
+      "sessionId": "<mainSessionId>",
+      "harness": "opencode"
+    }
+  ]
+  ```
+- `<mainSessionId>/flare.json`:
+  ```json
+  [
+    {
+      "session": "<subSessionId>",
+      "name": "frontend",
+      "cwd": "/path/to/project/frontend",
+      "status": "running",
+      "task": "build-login",
+      "harness": "agy"
+    }
+  ]
+  ```
+- All writes remain serialized (`withFlareLock` / `withMapLock`) and atomic (`atomicWriteJson` with `renameWithRetry` + `os.homedir()` + `normalizeDirPath` for Windows/macOS/Linux compatibility).
 
-## Approval
-Reply "approve" to implement prompt changes.
+### 2. Unified `agentbus` Tool Contract (MCP Server)
+Expose `agentbus` via a standalone MCP server usable by both OpenCode and AGY:
+- Actions: `send`, `btw`, `create`, `rename`, `delete`, `list` (plus `wait` / `poll` fallback for harnesses that cannot receive pushed turns).
+- Optional `harness?: "opencode" | "agy"` parameter on `create` and `send` (defaults to the active MAIN harness).
+- Identical `<agent id="main" task="...">...</agent>` input envelope and `<agent id="<name>" task="...">...</agent>` completion/interruption output envelope.
+
+### 3. Pluggable Session Drivers
+- **OpenCode Driver**:
+  - Connects to the local OpenCode service (`opencode service` HTTP/SDK API).
+  - Implements `createSession`, `moveDirectory`, `promptAsync`, `wait`, `generate` (`btw`), `compact`, `remove`, and `getSession`.
+- **AGY Driver**:
+  - Uses the `google-antigravity` Python SDK (persistent `Conversation` / `LocalAgentConfig`) or headless `agy` CLI.
+  - Implements the same driver interface (`createSession`, `prompt`, `wait`, `btw`, `remove`, interruption detection).
+- Both drivers update `<mainId>/flare.json` immediately on `create`, `send` (`running`), `completed`, `interrupted`, `rename`, `delete`, and directory changes.
+
+### 4. Thin Harness Adapters
+
+#### OpenCode Adapter (`.opencode/plugins/agentbus/`)
+- `tui.tsx` stays unchanged — it already watches `~/.agents/.agentbus/<id>/flare.json` and renders blinking yellow `●` / solid green `●` `AGENTNAME - taskName` in the right sidebar regardless of which harness runs the sub-agent.
+- `/agentbus-init` & `context`/`compaction` hooks remain in the OpenCode plugin; tool execution delegates to the shared core/MCP logic.
+
+#### AGY Adapter (`~/.gemini/config/plugins/agentbus/`)
+- `plugin.json`: Plugin manifest.
+- `rules/AGENTS.md`: Static coordinator instructions (`STATIC_HEAD_SYSTEM_PROMPT` equivalent).
+- `mcp_config.json`: Registers the shared `agentbus` MCP server.
+- `skills/agentbus-init/SKILL.md`: Checks `map.json` and uses `ask_question` for `Compact` / `New` (`Remove` / `Keep`) / `Cancel` when a MAIN session already exists.
+- `hooks.json`: `SessionStart`, `PostToolUse`, and `Stop` hooks to keep `flare.json` statuses synced.
+- **AGY Sidecar**: Lightweight HTML/JS panel watching `~/.agents/.agentbus/<id>/flare.json` to display the live status board (opened via `sidecar://` link).
+
+### 5. Completion Notification Across Harnesses
+- **When MAIN is OpenCode**: Driver/MCP pushes the `<agent>` completion block into MAIN via OpenCode's `session.prompt` API.
+- **When MAIN is AGY**: Since external processes cannot inject a turn into an interactive `agy` CLI session directly, support `agentbus(action="wait")` (blocking wait for next completed sub-agent) or SDK-level callback when running MAIN via the AGY SDK.
