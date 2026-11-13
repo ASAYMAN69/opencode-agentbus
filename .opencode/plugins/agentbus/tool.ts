@@ -44,9 +44,9 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
         properties: {
           action: {
             type: "string",
-            enum: ["send", "btw", "create", "rename", "delete", "list"],
+            enum: ["send", "btw", "create", "rename", "delete", "interrupt", "list"],
             description:
-              "Action to perform: 'send' (shoot-and-forget task), 'btw' (ephemeral question), 'create' (new agent), 'rename' (rename agent), 'delete' (delete agent), 'list' (view all agents)"
+              "Action to perform: 'send' (shoot-and-forget task), 'btw' (ephemeral question), 'create' (new agent), 'rename' (rename agent), 'delete' (delete agent), 'interrupt' (interrupt running agent and return last tool/thinking), 'list' (view all agents)"
           },
           agent: {
             type: "string",
@@ -266,7 +266,82 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
           return { content: `[/btw answer from ${agent}]:\n${answer}` }
         }
 
-        return { content: `Unknown action '${action}'. Supported: send, btw, create, rename, delete, list.` }
+        if (action === "interrupt") {
+          if (!agent) return { content: "Error: 'agent' identifier is required for action='interrupt'." }
+          const registry = await getAgents()
+          if (!registry[agent]) return { content: `Error: Sub-agent '${agent}' not found.` }
+
+          const sid = registry[agent].sessionID
+          const activeInfo = activeTasks.get(sid)
+          activeTasks.delete(sid)
+
+          try {
+            await ctx.session.interrupt({ sessionID: sid, resume: false })
+          } catch {}
+
+          await setAgentStatus(
+            agent,
+            { sessionID: sid, task: activeInfo?.task, status: "interrupted", finishedAt: Date.now() },
+            headSessionID
+          )
+
+          let lastTool = ""
+          let lastThinking = ""
+          let lastText = ""
+
+          try {
+            const msgs = await ctx.session.context({ sessionID: sid })
+            if (Array.isArray(msgs)) {
+              for (let i = msgs.length - 1; i >= 0; i--) {
+                const m = msgs[i]
+                const isAssistant =
+                  m?.role === "assistant" ||
+                  m?.author === "assistant" ||
+                  m?.agent === agent ||
+                  m?.type === "assistant"
+                if (!isAssistant) continue
+
+                const parts = Array.isArray(m.content) ? m.content : Array.isArray(m.parts) ? m.parts : []
+                for (let j = parts.length - 1; j >= 0; j--) {
+                  const p = parts[j]
+                  if (!lastTool && (p?.type === "tool" || p?.type === "tool_use" || p?.tool)) {
+                    const toolName = p.tool || p.name || "unknown"
+                    const inputVal = p.state?.input ?? p.input ?? p.args
+                    const statusVal = p.state?.status ? ` [${p.state.status}]` : ""
+                    const inputStr = inputVal !== undefined ? `\nInput: ${JSON.stringify(inputVal)}` : ""
+                    lastTool = `${toolName}${statusVal}${inputStr}`
+                  }
+                  if (!lastThinking && (p?.type === "thinking" || p?.type === "reasoning")) {
+                    const thinkVal = p.thinking || p.text || p.content || ""
+                    if (thinkVal) lastThinking = String(thinkVal)
+                  }
+                  if (!lastText && p?.type === "text" && p.text) {
+                    lastText = String(p.text)
+                  }
+                  if (lastTool && lastThinking) break
+                }
+
+                if (!lastText && typeof m.text === "string" && m.text) lastText = m.text
+                if (!lastText && typeof m.content === "string" && m.content) lastText = m.content
+                if (lastTool || lastThinking || lastText) break
+              }
+            }
+          } catch {}
+
+          const sections: string[] = [`Interrupted sub-agent [${agent}] (Session: ${sid}).`]
+          if (lastThinking) sections.push(`Last Thinking:\n${lastThinking}`)
+          if (lastTool) sections.push(`Last Tool Call:\n${lastTool}`)
+          if (!lastThinking && !lastTool && lastText) sections.push(`Last Output:\n${lastText}`)
+          if (!lastThinking && !lastTool && !lastText) {
+            sections.push("No tool call or thinking was recorded before interruption.")
+          }
+
+          return { content: sections.join("\n\n") }
+        }
+
+        return {
+          content: `Unknown action '${action}'. Supported: send, btw, create, rename, delete, interrupt, list.`
+        }
       }
     })
   })

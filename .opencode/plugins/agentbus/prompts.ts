@@ -48,9 +48,11 @@ Use the 'agentbus' tool with one of these actions:
                       Requires: agent, role. Optional: workingDirectory, writeScope.
 - action: "rename" -> Renames an existing sub-agent.
                       Requires: agent, newName.
-- action: "delete" -> Deletes and removes a sub-agent session.
-                      Requires: agent.
-- action: "list"   -> Lists active sub-agents and their persistent sessions.
+- action: "delete"    -> Deletes and removes a sub-agent session.
+                         Requires: agent.
+- action: "interrupt" -> Interrupts an active sub-agent session and returns its last called tool and thinking.
+                         Requires: agent.
+- action: "list"      -> Lists active sub-agents and their persistent sessions.
 
 DELEGATION RULES (file-based workflow):
 Workspace folders: AGENTS/CONTEXT/ (global context), AGENTS/TASKS/ (task files), AGENTS/COMPLETIONS/ (summaries).
