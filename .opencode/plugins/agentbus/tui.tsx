@@ -1,52 +1,252 @@
 import { Plugin } from "@opencode/plugin/tui"
 import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
 import { createSignal, onCleanup } from "solid-js"
+
+interface FlareEntry {
+  session: string
+  name: string
+  cwd: string
+  status?: string
+  task?: string
+}
+
+interface InitPromptData {
+  id: string
+  workingDirectory: string
+  newSessionId: string
+  prevSessionId: string
+  userText?: string
+  delivery?: string
+}
 
 export default Plugin.define({
   id: "agentbus.tui",
   setup(context: any) {
-    const [statuses, setStatuses] = createSignal<any>({})
-    const readStatuses = () => {
+    const agentbusDir = path.join(os.homedir(), ".agents", ".agentbus")
+
+    const [headSessions, setHeadSessions] = createSignal<Set<string>>(new Set())
+    const [headFlares, setHeadFlares] = createSignal<Map<string, FlareEntry[]>>(new Map())
+    const [flareMap, setFlareMap] = createSignal<Map<string, FlareEntry>>(new Map())
+    const [blinkOn, setBlinkOn] = createSignal<boolean>(true)
+
+    let handlingPrompt = false
+
+    const writeInitAction = (payload: Record<string, unknown>) => {
       try {
-        const raw = fs.readFileSync("/home/asayman/.config/opencode/plugins/agentbus/status.json", "utf-8")
-        setStatuses(JSON.parse(raw) || {})
-      } catch {
-        setStatuses({})
+        fs.mkdirSync(agentbusDir, { recursive: true })
+        const actionPath = path.join(agentbusDir, "init_action.json")
+        const tmpPath = `${actionPath}.tmp.${process.pid}.${Date.now()}`
+        fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf-8")
+        fs.renameSync(tmpPath, actionPath)
+      } catch {}
+    }
+
+    const handleInitPrompt = async (promptData: InitPromptData) => {
+      handlingPrompt = true
+      try {
+        const dirName = path.basename(promptData.workingDirectory) || promptData.workingDirectory
+        while (true) {
+          const choice = await context.ui?.dialog?.select?.({
+            title: "Another Main Agent Exists",
+            message: `A main agent (${promptData.prevSessionId}) already exists for ${dirName}.`,
+            options: [
+              { title: "Compact — Compact existing main agent and open it", value: "compact" },
+              { title: "New — Replace with a brand new main agent", value: "new" },
+              { title: "Cancel — Stop initiation", value: "cancel" }
+            ]
+          })
+
+          if (!choice || choice === "cancel") {
+            return
+          }
+
+          if (choice === "compact") {
+            writeInitAction({
+              action: "compact",
+              prevSessionId: promptData.prevSessionId,
+              newSessionId: promptData.newSessionId,
+              workingDirectory: promptData.workingDirectory
+            })
+            try {
+              if (typeof context.ui?.router?.navigate === "function") {
+                context.ui.router.navigate("session", { sessionID: promptData.prevSessionId })
+              } else if (typeof context.route?.navigate === "function") {
+                context.route.navigate("session", { sessionID: promptData.prevSessionId })
+              }
+            } catch {}
+            return
+          }
+
+          if (choice === "new") {
+            const subChoice = await context.ui?.dialog?.select?.({
+              title: "Existing Sub-Agents",
+              message: "What should happen to the existing sub-agents?",
+              options: [
+                { title: "Remove existing subagents", value: "remove" },
+                { title: "Keep existing subagents", value: "keep" },
+                { title: "Back", value: "back" }
+              ]
+            })
+
+            if (!subChoice || subChoice === "back") {
+              continue
+            }
+
+            if (subChoice === "remove") {
+              writeInitAction({
+                action: "new_remove",
+                prevSessionId: promptData.prevSessionId,
+                newSessionId: promptData.newSessionId,
+                workingDirectory: promptData.workingDirectory,
+                userText: promptData.userText || "",
+                delivery: promptData.delivery || "steer"
+              })
+              return
+            }
+
+            if (subChoice === "keep") {
+              writeInitAction({
+                action: "new_keep",
+                prevSessionId: promptData.prevSessionId,
+                newSessionId: promptData.newSessionId,
+                workingDirectory: promptData.workingDirectory,
+                userText: promptData.userText || "",
+                delivery: promptData.delivery || "steer"
+              })
+              return
+            }
+          }
+        }
+      } finally {
+        handlingPrompt = false
       }
     }
-    readStatuses()
-    const interval = setInterval(readStatuses, 1000)
-    onCleanup(() => clearInterval(interval))
+
+    const readData = () => {
+      if (!handlingPrompt) {
+        const promptPath = path.join(agentbusDir, "init_prompt.json")
+        try {
+          if (fs.existsSync(promptPath)) {
+            const raw = fs.readFileSync(promptPath, "utf-8")
+            try {
+              fs.unlinkSync(promptPath)
+            } catch {}
+            const parsed = JSON.parse(raw) as InitPromptData
+            if (parsed?.prevSessionId && parsed?.newSessionId) {
+              void handleInitPrompt(parsed)
+            }
+          }
+        } catch {}
+      }
+      const nextHeads = new Set<string>()
+      const nextHeadFlares = new Map<string, FlareEntry[]>()
+      const nextFlares = new Map<string, FlareEntry>()
+      try {
+        const entries = fs.readdirSync(agentbusDir, { withFileTypes: true })
+        for (const entry of entries) {
+          if (entry.isDirectory()) {
+            const headId = entry.name
+            nextHeads.add(headId)
+            const flarePath = path.join(agentbusDir, entry.name, "flare.json")
+            try {
+              const raw = fs.readFileSync(flarePath, "utf-8")
+              const parsed = JSON.parse(raw)
+              if (Array.isArray(parsed)) {
+                const validEntries: FlareEntry[] = []
+                for (const item of parsed) {
+                  if (item && typeof item.session === "string" && typeof item.name === "string") {
+                    validEntries.push(item)
+                    nextFlares.set(item.session, item)
+                  }
+                }
+                nextHeadFlares.set(headId, validEntries)
+              }
+            } catch {}
+          }
+        }
+      } catch {}
+
+      setHeadSessions(nextHeads)
+      setHeadFlares(nextHeadFlares)
+      setFlareMap(nextFlares)
+    }
+
+    readData()
+
+    // Event-driven watcher on ~/.agents/.agentbus/ so flare.json changes stream immediately to the sidebar
+    let watcher: fs.FSWatcher | undefined
+    const subWatchers = new Map<string, fs.FSWatcher>()
+    const syncSubWatchers = () => {
+      try {
+        const entries = fs.readdirSync(agentbusDir, { withFileTypes: true })
+        const activeDirs = new Set<string>()
+        for (const entry of entries) {
+          if (entry.isDirectory()) {
+            activeDirs.add(entry.name)
+            if (!subWatchers.has(entry.name)) {
+              try {
+                const subWatcher = fs.watch(path.join(agentbusDir, entry.name), (_ev, fname) => {
+                  if (!fname || !String(fname).includes(".tmp.")) {
+                    readData()
+                  }
+                })
+                subWatchers.set(entry.name, subWatcher)
+              } catch {}
+            }
+          }
+        }
+        for (const [name, w] of subWatchers.entries()) {
+          if (!activeDirs.has(name)) {
+            w.close()
+            subWatchers.delete(name)
+          }
+        }
+      } catch {}
+    }
+
+    try {
+      fs.mkdirSync(agentbusDir, { recursive: true })
+      watcher = fs.watch(agentbusDir, { recursive: true }, (_eventType, filename) => {
+        const fname = filename ? String(filename) : ""
+        if (!fname || (!fname.includes(".tmp.") && (fname.endsWith("flare.json") || fname.endsWith("init_prompt.json") || !fname.includes(".")))) {
+          readData()
+        }
+      })
+    } catch {
+      // Fallback for platforms where recursive fs.watch is unavailable: watch root + each session subdir
+      try {
+        syncSubWatchers()
+        watcher = fs.watch(agentbusDir, () => {
+          syncSubWatchers()
+          readData()
+        })
+      } catch {}
+    }
+
+    // Fallback poll in case fs.watch misses an event
+    const interval = setInterval(readData, 2000)
+    const blinkInterval = setInterval(() => setBlinkOn(v => !v), 500)
+    onCleanup(() => {
+      watcher?.close()
+      for (const w of subWatchers.values()) w.close()
+      subWatchers.clear()
+      clearInterval(interval)
+      clearInterval(blinkInterval)
+    })
 
     function getBadge(sid: string) {
       if (!sid) return null
-      const session = context.data?.session?.get?.(sid)
-      const title = session?.title || ""
 
-      let isMain = false
-      try {
-        const storedHead = context.storage?.get?.("head_session_id")
-        if (storedHead === sid) isMain = true
-      } catch {}
-
-      const lower = title.toLowerCase()
-      if (lower.startsWith("[main]") || lower.includes("main agent") || lower.includes("head")) {
-        isMain = true
-      }
-
-      if (isMain) {
+      if (headSessions().has(sid)) {
         return <text bg="red" fg="#d0d0d0" bold> MAIN </text>
       }
 
-      if (title.startsWith("AgentBus:")) {
-        const name = title.replace("AgentBus:", "").trim().toUpperCase()
-        return <text bg="yellow" fg="black" bold> {name} </text>
+      const entry = flareMap().get(sid)
+      if (entry?.name) {
+        return <text bg="yellow" fg="black" bold> {entry.name.toUpperCase()} </text>
       }
-
-      if (lower.includes("frontend")) return <text bg="yellow" fg="black" bold> FRONTEND </text>
-      if (lower.includes("backend")) return <text bg="yellow" fg="black" bold> BACKEND </text>
-      if (lower.includes("tester")) return <text bg="yellow" fg="black" bold> TESTER </text>
-      if (lower.includes("dbmaster")) return <text bg="yellow" fg="black" bold> DBMASTER </text>
 
       return null
     }
@@ -68,21 +268,53 @@ export default Plugin.define({
       }
     })
 
-    // 2. Right navbar / sidebar: Show processes and status of each delegated sub-agent
+    function renderStatusRow(entry: FlareEntry, includeName: boolean) {
+      const status = entry.status || "idle"
+      const label = entry.task ? (includeName ? `${entry.name} — ${entry.task}` : entry.task) : (includeName ? entry.name : "")
+
+      if (status === "running") {
+        return (
+          <box flexDirection="row">
+            <text fg="yellow" bold>{blinkOn() ? "● " : "  "}</text>
+            {label ? <text fg="#a0a0a0">{label}</text> : null}
+          </box>
+        )
+      }
+      if (status === "completed") {
+        return (
+          <box flexDirection="row">
+            <text fg="green" bold>● </text>
+            {label ? <text fg="#808080">{label}</text> : null}
+          </box>
+        )
+      }
+      if (status === "interrupted") {
+        return (
+          <box flexDirection="row">
+            <text fg="red" bold>● </text>
+            {label ? <text fg="#808080">{label}</text> : null}
+          </box>
+        )
+      }
+      return (
+        <box flexDirection="row">
+          <text fg="#606060">● </text>
+          {label ? <text fg="#606060">{label}</text> : null}
+        </box>
+      )
+    }
+
+    // 2. Right navbar / sidebar: Show processes and status of each delegated sub-agent from flare.json
     const unregisterSidebarSlot = context.ui?.slot?.({
       append: "sidebar.content",
       render: ({ sessionID }: { sessionID?: string }) => {
         if (!sessionID) return null
-        const session = context.data?.session?.get?.(sessionID)
-        const title = session?.title || ""
-        const lower = title.toLowerCase()
 
-        // Main agent: show all sub-agent statuses in the sidebar
-        const isMain = lower.startsWith("[main]") || lower.includes("main agent") || lower.includes("head")
+        // Main agent: show all sub-agent statuses from this session's flare.json
+        const isMain = headSessions().has(sessionID)
         if (isMain) {
-          const allStatuses = statuses()
-          const keys = Object.keys(allStatuses)
-          if (keys.length === 0) {
+          const entries = headFlares().get(sessionID) || []
+          if (entries.length === 0) {
             return (
               <box paddingLeft={1}>
                 <text fg="#606060">no sub-agents</text>
@@ -91,92 +323,17 @@ export default Plugin.define({
           }
           return (
             <box paddingLeft={1} flexDirection="column">
-              {keys.map((agentKey) => {
-                const info = allStatuses[agentKey]
-                if (info?.status === "running") {
-                  return (
-                    <box flexDirection="row">
-                      <text fg="yellow" bold>● running: </text>
-                      <text fg="#a0a0a0">{agentKey} — {info.task}</text>
-                    </box>
-                  )
-                }
-                if (info?.status === "completed") {
-                  return (
-                    <box flexDirection="row">
-                      <text fg="green" bold>✓ done: </text>
-                      <text fg="#808080">{agentKey} — {info.task}</text>
-                    </box>
-                  )
-                }
-                if (info?.status === "interrupted") {
-                  return (
-                    <box flexDirection="row">
-                      <text fg="red" bold>✗ interrupted: </text>
-                      <text fg="#808080">{agentKey} — {info.task}</text>
-                    </box>
-                  )
-                }
-                return (
-                  <box>
-                    <text fg="#606060">{agentKey}: idle</text>
-                  </box>
-                )
-              })}
+              {entries.map((entry) => renderStatusRow(entry, true))}
             </box>
           )
         }
 
-        // Check if this sidebar item is a sub-agent
-        if (title.startsWith("AgentBus:") || lower.includes("frontend") || lower.includes("backend") || lower.includes("tester") || lower.includes("dbmaster")) {
-          let agentKey = ""
-          if (title.startsWith("AgentBus:")) {
-            agentKey = title.replace("AgentBus:", "").trim().toLowerCase()
-          } else {
-            const l = title.toLowerCase()
-            if (l.includes("frontend")) agentKey = "frontend"
-            else if (l.includes("backend")) agentKey = "backend"
-            else if (l.includes("tester")) agentKey = "tester"
-            else if (l.includes("dbmaster")) agentKey = "dbmaster"
-          }
-
-          let statusInfo: any = null
-          try {
-            const raw = fs.readFileSync("/home/asayman/.config/opencode/plugins/agentbus/status.json", "utf-8")
-            const statuses = JSON.parse(raw) || {}
-            statusInfo = statuses[agentKey]
-          } catch {}
-
-          if (statusInfo?.status === "running") {
-            return (
-              <box paddingLeft={1} flexDirection="row">
-                <text fg="yellow" bold>● running: </text>
-                <text fg="#a0a0a0">{statusInfo.task}</text>
-              </box>
-            )
-          }
-
-          if (statusInfo?.status === "completed") {
-            return (
-              <box paddingLeft={1} flexDirection="row">
-                <text fg="green" bold>✓ done: </text>
-                <text fg="#808080">{statusInfo.task}</text>
-              </box>
-            )
-          }
-
-          if (statusInfo?.status === "interrupted") {
-            return (
-              <box paddingLeft={1} flexDirection="row">
-                <text fg="red" bold>✗ interrupted: </text>
-                <text fg="#808080">{statusInfo.task}</text>
-              </box>
-            )
-          }
-
+        // Sub-agent: show its own status from flare.json
+        const flareEntry = flareMap().get(sessionID)
+        if (flareEntry) {
           return (
             <box paddingLeft={1}>
-              <text fg="#606060">idle</text>
+              {renderStatusRow(flareEntry, false)}
             </box>
           )
         }
