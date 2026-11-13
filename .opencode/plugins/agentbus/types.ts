@@ -27,9 +27,11 @@ export interface ActiveTaskInfo {
 }
 
 export interface InitActionPayload {
-  action: "compact" | "new_remove" | "new_keep"
-  prevSessionId: string
-  newSessionId: string
+  action: "compact" | "new_remove" | "new_keep" | "sync_dir"
+  prevSessionId?: string
+  newSessionId?: string
+  sessionID?: string
+  directory?: string
   workingDirectory?: string
   userText?: string
   delivery?: string

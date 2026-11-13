@@ -81,11 +81,10 @@ export default {
           title: `${agentId} | ${dirName}`
         })
 
+        const resolvedCwd = path.resolve(rootDir, workingDirectory || template.workingDirectory || ".")
         try {
-          const wd = template.workingDirectory || agentId
-          const abs = path.resolve(rootDir, wd)
-          await fs.mkdir(abs, { recursive: true })
-          await ctx.session.move({ sessionID: session.id, directory: abs })
+          await fs.mkdir(resolvedCwd, { recursive: true })
+          await ctx.session.move({ sessionID: session.id, directory: resolvedCwd })
         } catch {}
 
         const headId = await getHeadSessionID()
@@ -107,7 +106,7 @@ export default {
           id: agentId,
           sessionID: session.id,
           role: template.role,
-          workingDirectory: workingDirectory || template.workingDirectory || ".",
+          workingDirectory: resolvedCwd,
           writeScope: writeScope || template.writeScope,
           skills: template.skills || []
         }

@@ -32,6 +32,60 @@ export default Plugin.define({
     const [blinkOn, setBlinkOn] = createSignal<boolean>(true)
 
     let handlingPrompt = false
+    let isInitialRead = true
+    const knownSubSessions = new Set<string>()
+    const lastSyncedDirs = new Map<string, string>()
+
+    const normDir = (d: string) => {
+      const resolved = path.resolve(d)
+      return process.platform === "win32" ? resolved.toLowerCase() : resolved
+    }
+
+    const syncLiveDirectories = (flares: Map<string, FlareEntry>, heads: Set<string>) => {
+      // Check sub-agent directories from TUI live session cache
+      for (const [sid, entry] of flares.entries()) {
+        const liveDir = context.data?.session?.get?.(sid)?.directory
+        if (typeof liveDir === "string" && liveDir && normDir(liveDir) !== normDir(entry.cwd || ".")) {
+          if (lastSyncedDirs.get(sid) !== normDir(liveDir)) {
+            lastSyncedDirs.set(sid, normDir(liveDir))
+            writeInitAction({ action: "sync_dir", sessionID: sid, directory: liveDir })
+          }
+        }
+      }
+      // Check main agent directories from TUI live session cache
+      try {
+        const mapPath = path.join(agentbusDir, "map.json")
+        if (fs.existsSync(mapPath)) {
+          const mapEntries = JSON.parse(fs.readFileSync(mapPath, "utf-8"))
+          if (Array.isArray(mapEntries)) {
+            for (const headId of heads) {
+              const liveDir = context.data?.session?.get?.(headId)?.directory
+              const mapEntry = mapEntries.find((m: any) => m?.sessionId === headId)
+              if (
+                typeof liveDir === "string" &&
+                liveDir &&
+                mapEntry?.workingDirectory &&
+                normDir(liveDir) !== normDir(mapEntry.workingDirectory)
+              ) {
+                if (lastSyncedDirs.get(headId) !== normDir(liveDir)) {
+                  lastSyncedDirs.set(headId, normDir(liveDir))
+                  writeInitAction({ action: "sync_dir", sessionID: headId, directory: liveDir })
+                }
+              }
+            }
+          }
+        }
+      } catch {}
+    }
+
+    const openSubAgentTab = (sessionID: string) => {
+      if (!sessionID || typeof sessionID !== "string" || !sessionID.startsWith("ses")) return
+      const tabs = context.ui?.tabs || context.tabs
+      if (!tabs || typeof tabs.open !== "function") return
+      try {
+        void Promise.resolve(tabs.open(sessionID)).catch(() => {})
+      } catch {}
+    }
 
     const writeInitAction = (payload: Record<string, unknown>) => {
       try {
@@ -171,6 +225,17 @@ export default Plugin.define({
       setHeadSessions(nextHeads)
       setHeadFlares(nextHeadFlares)
       setFlareMap(nextFlares)
+      syncLiveDirectories(nextFlares, nextHeads)
+
+      for (const sid of nextFlares.keys()) {
+        if (!knownSubSessions.has(sid)) {
+          knownSubSessions.add(sid)
+          if (!isInitialRead) {
+            openSubAgentTab(sid)
+          }
+        }
+      }
+      isInitialRead = false
     }
 
     readData()
@@ -228,12 +293,16 @@ export default Plugin.define({
     // Fallback poll in case fs.watch misses an event
     const interval = setInterval(readData, 2000)
     const blinkInterval = setInterval(() => setBlinkOn(v => !v), 500)
+    const unsubMoved = context.data?.on?.("session.next.moved", () => readData())
+    const unsubUpdated = context.data?.on?.("session.updated", () => readData())
     onCleanup(() => {
       watcher?.close()
       for (const w of subWatchers.values()) w.close()
       subWatchers.clear()
       clearInterval(interval)
       clearInterval(blinkInterval)
+      unsubMoved?.()
+      unsubUpdated?.()
     })
 
     function getBadge(sid: string) {

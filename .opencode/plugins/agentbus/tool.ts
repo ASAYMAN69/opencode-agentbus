@@ -104,7 +104,34 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
 
         if (action === "list") {
           const flareEntries = await readFlare(headSessionID)
-          return { content: JSON.stringify(flareEntries, null, 2) }
+          const liveDirs = new Map<string, string>()
+          await Promise.all(
+            flareEntries.map(async e => {
+              try {
+                const sess = await ctx.session.get({ sessionID: e.session })
+                const live = sess?.directory || sess?.location?.directory
+                if (typeof live === "string" && live) {
+                  liveDirs.set(e.session, path.resolve(live))
+                }
+              } catch {}
+            })
+          )
+
+          let dirty = false
+          await updateFlare(headSessionID, entries => {
+            for (const entry of entries) {
+              const live = liveDirs.get(entry.session)
+              const normalized = live || path.resolve(rootDir, entry.cwd || ".")
+              if (entry.cwd !== normalized) {
+                entry.cwd = normalized
+                dirty = true
+              }
+            }
+            return dirty ? entries : null
+          })
+
+          const updated = dirty ? await readFlare(headSessionID) : flareEntries
+          return { content: JSON.stringify(updated, null, 2) }
         }
 
         if (action === "create") {
@@ -117,7 +144,7 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
           }
 
           const created = await initSubAgentSession(agent, role, workingDirectory, writeScope)
-          const cwd = workingDirectory || created.workingDirectory || "."
+          const cwd = path.resolve(rootDir, workingDirectory || created.workingDirectory || ".")
           await updateFlareEntry(headSessionID, {
             session: created.sessionID,
             name: agent,
@@ -126,7 +153,7 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
           })
 
           return {
-            content: `Successfully created persistent sub-agent [${agent}] (Session: ${created.sessionID}, WorkingDir: ${created.workingDirectory}).`
+            content: `Successfully created persistent sub-agent [${agent}] (Session: ${created.sessionID}, WorkingDir: ${cwd}).`
           }
         }
 
@@ -176,7 +203,31 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
           }
 
           const target = await getOrCreateAgentSession(agent)
-          const cwd = workingDirectory || target.workingDirectory || "."
+          let cwd = path.resolve(rootDir, target.workingDirectory || ".")
+
+          if (workingDirectory) {
+            const abs = path.resolve(rootDir, workingDirectory)
+            cwd = abs
+            const registry = await getAgents()
+            if (registry[agent]) {
+              registry[agent].workingDirectory = abs
+              await saveAgents(registry)
+            }
+            try {
+              await fs.mkdir(abs, { recursive: true })
+              await ctx.session.move({ sessionID: target.sessionID, directory: abs })
+            } catch {}
+          } else {
+            // Reconcile with the session's actual live directory before dispatching
+            try {
+              const sess = await ctx.session.get({ sessionID: target.sessionID })
+              const live = sess?.directory || sess?.location?.directory
+              if (typeof live === "string" && live) {
+                cwd = path.resolve(live)
+              }
+            } catch {}
+          }
+
           await updateFlareEntry(headSessionID, {
             session: target.sessionID,
             name: agent,
@@ -184,19 +235,6 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
             status: "running",
             task
           })
-
-          if (workingDirectory) {
-            const registry = await getAgents()
-            if (registry[agent]) {
-              registry[agent].workingDirectory = workingDirectory
-              await saveAgents(registry)
-            }
-            try {
-              const abs = path.resolve(rootDir, workingDirectory)
-              await fs.mkdir(abs, { recursive: true })
-              await ctx.session.move({ sessionID: target.sessionID, directory: abs })
-            } catch {}
-          }
 
           if (taskFilePath) {
             const absTaskPath = path.resolve(rootDir, taskFilePath)

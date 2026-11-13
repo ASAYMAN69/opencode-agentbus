@@ -114,6 +114,25 @@ export function createLifecycleManager(deps: LifecycleDeps) {
     activeTasks.delete(sid)
 
     try {
+      let liveCwd = ""
+      try {
+        const sess = await ctx.session.get({ sessionID: sid })
+        const rawDir = sess?.directory || sess?.location?.directory
+        if (typeof rawDir === "string" && rawDir) {
+          liveCwd = path.resolve(rawDir)
+        }
+      } catch {}
+
+      if (liveCwd && info.mainSessionID) {
+        await updateFlare(info.mainSessionID, entries => {
+          const idx = entries.findIndex(e => e.session === sid)
+          if (idx < 0 || entries[idx].cwd === liveCwd) return null
+          entries[idx].cwd = liveCwd
+          return entries
+        })
+      }
+
+      const cwdAttr = liveCwd ? ` cwd="${liveCwd}"` : ""
       const result = await checkSessionInterrupted(sid, info.agentId)
       if (result.interrupted) {
         await setAgentStatus(
@@ -128,7 +147,7 @@ export function createLifecycleManager(deps: LifecycleDeps) {
         })
 
         if (info.mainSessionID) {
-          const notification = `<agent id="${info.agentId}" task="${info.task}" status="interrupted">
+          const notification = `<agent id="${info.agentId}" task="${info.task}"${cwdAttr} status="interrupted">
 Task was interrupted before completion. Reason: ${result.reason || "Execution stopped."}
 </agent>`
           await ctx.session.prompt({
@@ -145,7 +164,7 @@ Task was interrupted before completion. Reason: ${result.reason || "Execution st
         )
 
         if (info.mainSessionID) {
-          const notification = `<agent id="${info.agentId}" task="${info.task}">
+          const notification = `<agent id="${info.agentId}" task="${info.task}"${cwdAttr}>
 ${result.summary}
 </agent>`
           await ctx.session.prompt({
@@ -375,6 +394,12 @@ ${result.summary}
             act.userText || "",
             act.delivery || "steer"
           )
+        } else if (act?.action === "sync_dir" && act?.sessionID && act?.directory) {
+          if (await isHeadSession(act.sessionID)) {
+            await handleMainDirectoryChanged(act.sessionID, act.directory)
+          } else {
+            await handleSubAgentDirectoryChanged(act.sessionID, act.directory)
+          }
         } else if (act?.action === "new_keep" && act?.prevSessionId && act?.newSessionId) {
           const prevDir = getSessionDir(act.prevSessionId)
           const newDir = getSessionDir(act.newSessionId)
@@ -387,6 +412,12 @@ ${result.summary}
             act.userText || "",
             act.delivery || "steer"
           )
+        } else if (act?.action === "sync_dir" && act?.sessionID && act?.directory) {
+          if (await isHeadSession(act.sessionID)) {
+            await handleMainDirectoryChanged(act.sessionID, act.directory)
+          } else {
+            await handleSubAgentDirectoryChanged(act.sessionID, act.directory)
+          }
         }
       } catch {
         // File does not exist or invalid JSON
@@ -418,14 +449,30 @@ ${result.summary}
               const info = activeTasks.get(sid)!
               await handleSubAgentFinished(sid, info)
             }
-          } else if (event.type === "session.updated") {
+          } else if (event.type === "session.updated" || event.type === "session.next.moved") {
             const sid = (event as any).data?.sessionID || (event as any).data?.info?.id || (event as any).sessionID
-            const newDir = (event as any).data?.info?.directory || (event as any).directory
-            if (sid && typeof newDir === "string" && newDir) {
-              if (await isHeadSession(sid)) {
-                await handleMainDirectoryChanged(sid, newDir)
-              } else {
-                await handleSubAgentDirectoryChanged(sid, newDir)
+            if (sid) {
+              const locDir = (event as any).data?.location?.directory || (event as any).location?.directory
+              const subDir = (event as any).data?.subdirectory
+              let newDir =
+                (locDir && subDir ? path.resolve(locDir, subDir) : locDir) ||
+                (event as any).data?.info?.directory ||
+                (event as any).data?.directory ||
+                (event as any).directory
+
+              if (!newDir) {
+                try {
+                  const sess = await ctx.session.get({ sessionID: sid })
+                  newDir = sess?.directory
+                } catch {}
+              }
+
+              if (typeof newDir === "string" && newDir) {
+                if (await isHeadSession(sid)) {
+                  await handleMainDirectoryChanged(sid, newDir)
+                } else {
+                  await handleSubAgentDirectoryChanged(sid, newDir)
+                }
               }
             }
           } else if (event.type === "session.deleted") {
