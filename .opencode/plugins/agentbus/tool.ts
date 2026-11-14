@@ -1,20 +1,25 @@
 import * as fs from "node:fs/promises"
 import * as path from "node:path"
-import { isHeadSession, readFlare, removeFlareEntry, updateFlare, updateFlareEntry } from "./store.ts"
+import {
+  findAgentKey,
+  readHeadAgents,
+  resolveSession,
+  updateHeadAgents,
+  updateIndex
+} from "./store.ts"
 import type { ActiveTaskInfo, AgentRegistryEntry } from "./types.ts"
 
 export interface ToolDeps {
   ctx: any
   rootDir: string
-  getAgents: () => Promise<Record<string, AgentRegistryEntry>>
-  saveAgents: (agents: Record<string, AgentRegistryEntry>) => Promise<void>
   initSubAgentSession: (
+    headSessionID: string,
     agentId: string,
     role?: string,
     workingDirectory?: string,
     writeScope?: string[]
   ) => Promise<AgentRegistryEntry>
-  getOrCreateAgentSession: (agentId: string) => Promise<AgentRegistryEntry>
+  getOrCreateAgentSession: (headSessionID: string, agentId: string) => Promise<AgentRegistryEntry>
   activeTasks: Map<string, ActiveTaskInfo>
   setAgentStatus: (agentId: string, info: any, headSessionID?: string) => Promise<void>
   handleSubAgentFinished: (sid: string, info: ActiveTaskInfo) => Promise<void>
@@ -24,8 +29,6 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
   const {
     ctx,
     rootDir,
-    getAgents,
-    saveAgents,
     initSubAgentSession,
     getOrCreateAgentSession,
     activeTasks,
@@ -38,48 +41,48 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
   await ctx.tool.transform((editor: any) => {
     editor.add({
       name: "agentbus",
-      description: "Coordinate, delegate, query, create, rename, or delete persistent sub-agents. Restricted to HEAD session.",
+      description:
+        "Manage and communicate with persistent sub-agents (send, btw, create, rename, delete, interrupt, list).",
       input: {
         type: "object",
         properties: {
           action: {
             type: "string",
             enum: ["send", "btw", "create", "rename", "delete", "interrupt", "list"],
-            description:
-              "Action to perform: 'send' (shoot-and-forget task), 'btw' (ephemeral question), 'create' (new agent), 'rename' (rename agent), 'delete' (delete agent), 'interrupt' (interrupt running agent and return last tool/thinking), 'list' (view all agents)"
+            description: "The action to perform."
           },
           agent: {
             type: "string",
-            description: "Target sub-agent identifier (e.g. 'frontend', 'backend', 'tester', 'dbmaster', or custom)"
+            description: "Sub-agent identifier (e.g., 'frontend', 'backend', 'tester', 'dbmaster', or custom name)."
           },
           task: {
             type: "string",
-            description: "Task title, brief identifier, or slug (required for action='send')"
+            description: "Short task identifier / title (required for action='send')."
           },
           message: {
             type: "string",
-            description: "Task instructions to relay to the sub-agent (required for action='send')"
+            description: "Detailed instructions or file path to task file (required for action='send')."
           },
           question: {
             type: "string",
-            description: "Ephemeral question for the sub-agent (required for action='btw')"
+            description: "Ephemeral question to ask the sub-agent (required for action='btw')."
           },
           role: {
             type: "string",
-            description: "Role description for new sub-agent (used with action='create')"
+            description: "Role description when creating a new custom sub-agent (action='create')."
           },
           workingDirectory: {
             type: "string",
-            description: "Working directory for new sub-agent or per-task override (defaults to agent's registered cwd / main cwd)"
+            description: "Working directory relative to workspace root (action='create' or optional override)."
           },
           writeScope: {
             type: "array",
             items: { type: "string" },
-            description: "Allowed write globs (used with action='create', e.g. ['mobile/**'])"
+            description: "Glob patterns defining allowed write paths (action='create')."
           },
           newName: {
             type: "string",
-            description: "New name for the sub-agent (used with action='rename')"
+            description: "New identifier name (required for action='rename')."
           },
           taskFilePath: {
             type: "string",
@@ -91,69 +94,65 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
       },
       execute: async (input: any, context: any) => {
         const sessionID = context?.sessionID
-        const isMain = sessionID ? await isHeadSession(sessionID) : false
-        if (!isMain) {
+        const resolved = sessionID ? await resolveSession(sessionID) : undefined
+        if (!resolved || resolved.kind !== "main") {
           return {
-            content: "Error: The 'agentbus' tool is restricted to the HEAD coordinator session. Run /agentbus-init first."
+            content:
+              "Error: Permission denied. This session is not registered in index.json and cannot run 'agentbus'. Run /agentbus-init first."
           }
         }
 
-        const headSessionID = sessionID
+        const headSessionID = resolved.headId
         const { action, agent, task, message, question, role, workingDirectory, writeScope, newName, taskFilePath } =
           input
 
         if (action === "list") {
-          const flareEntries = await readFlare(headSessionID)
+          const agents = await readHeadAgents(headSessionID)
+          const entries = Object.values(agents)
           const liveDirs = new Map<string, string>()
           await Promise.all(
-            flareEntries.map(async e => {
+            entries.map(async e => {
               try {
-                const sess = await ctx.session.get({ sessionID: e.session })
+                const sess = await ctx.session.get({ sessionID: e.sessionID })
                 const live = sess?.directory || sess?.location?.directory
                 if (typeof live === "string" && live) {
-                  liveDirs.set(e.session, path.resolve(live))
+                  liveDirs.set(e.sessionID, path.resolve(live))
                 }
               } catch {}
             })
           )
 
           let dirty = false
-          await updateFlare(headSessionID, entries => {
-            for (const entry of entries) {
-              const live = liveDirs.get(entry.session)
-              const normalized = live || path.resolve(rootDir, entry.cwd || ".")
-              if (entry.cwd !== normalized) {
-                entry.cwd = normalized
+          await updateHeadAgents(headSessionID, current => {
+            for (const key of Object.keys(current)) {
+              const entry = current[key]
+              const live = liveDirs.get(entry.sessionID)
+              const normalized = live || path.resolve(rootDir, entry.workingDirectory || ".")
+              if (entry.workingDirectory !== normalized) {
+                current[key] = { ...entry, workingDirectory: normalized }
                 dirty = true
               }
             }
-            return dirty ? entries : null
+            return dirty ? current : null
           })
 
-          const updated = dirty ? await readFlare(headSessionID) : flareEntries
-          return { content: JSON.stringify(updated, null, 2) }
+          const updated = dirty ? await readHeadAgents(headSessionID) : agents
+          return { content: JSON.stringify(Object.values(updated), null, 2) }
         }
 
         if (action === "create") {
           if (!agent) return { content: "Error: 'agent' identifier is required to create an agent." }
-          const registry = await getAgents()
-          if (registry[agent]) {
+          const agents = await readHeadAgents(headSessionID)
+          const existingKey = findAgentKey(agents, agent)
+          if (existingKey) {
             return {
-              content: `Error: Sub-agent '${agent}' already exists with session '${registry[agent].sessionID}'.`
+              content: `Error: Sub-agent '${agents[existingKey].id}' already exists with session '${agents[existingKey].sessionID}' (agent IDs are case-insensitive).`
             }
           }
 
-          const created = await initSubAgentSession(agent, role, workingDirectory, writeScope)
-          const cwd = path.resolve(rootDir, workingDirectory || created.workingDirectory || ".")
-          await updateFlareEntry(headSessionID, {
-            session: created.sessionID,
-            name: agent,
-            cwd,
-            status: "idle"
-          })
-
+          const created = await initSubAgentSession(headSessionID, agent, role, workingDirectory, writeScope)
           return {
-            content: `Successfully created persistent sub-agent [${agent}] (Session: ${created.sessionID}, WorkingDir: ${cwd}).`
+            content: `Successfully created persistent sub-agent [${created.id}] (Session: ${created.sessionID}, WorkingDir: ${created.workingDirectory}).`
           }
         }
 
@@ -161,40 +160,67 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
           if (!agent || !newName) {
             return { content: "Error: Both 'agent' and 'newName' are required for action='rename'." }
           }
-          const registry = await getAgents()
-          if (!registry[agent]) return { content: `Error: Sub-agent '${agent}' not found.` }
+          const agents = await readHeadAgents(headSessionID)
+          const oldKey = findAgentKey(agents, agent)
+          if (!oldKey || !agents[oldKey]) return { content: `Error: Sub-agent '${agent}' not found.` }
 
-          const entry = registry[agent]
-          await updateFlare(headSessionID, entries => {
-            const flareIdx = entries.findIndex(e => e.session === entry.sessionID)
-            if (flareIdx < 0) return null
-            entries[flareIdx].name = newName
-            return entries
+          const newKey = newName.toLowerCase()
+          const conflictKey = findAgentKey(agents, newName)
+          if (conflictKey && conflictKey !== oldKey) {
+            return {
+              content: `Error: Cannot rename '${agents[oldKey].id}' to '${newName}' because sub-agent '${agents[conflictKey].id}' already exists (agent IDs are case-insensitive).`
+            }
+          }
+
+          const targetEntry = agents[oldKey]
+          await updateHeadAgents(headSessionID, current => {
+            const entry = current[oldKey]
+            if (!entry) return null
+            delete current[oldKey]
+            current[newKey] = { ...entry, id: newName }
+            return current
           })
 
-          delete registry[agent]
-          entry.id = newName
-          registry[newName] = entry
-          await saveAgents(registry)
+          if (newKey !== oldKey) {
+            await updateIndex(idx => {
+              if (idx.bySession[targetEntry.sessionID]?.kind === "sub") {
+                idx.bySession[targetEntry.sessionID] = {
+                  kind: "sub",
+                  headId: headSessionID,
+                  key: newKey
+                }
+              }
+              return idx
+            })
+          }
 
-          return { content: `Successfully renamed sub-agent [${agent}] to [${newName}].` }
+          return { content: `Successfully renamed sub-agent [${targetEntry.id}] to [${newName}].` }
         }
 
         if (action === "delete") {
           if (!agent) return { content: "Error: 'agent' identifier is required for action='delete'." }
-          const registry = await getAgents()
-          if (!registry[agent]) return { content: `Error: Sub-agent '${agent}' not found.` }
+          const agents = await readHeadAgents(headSessionID)
+          const key = findAgentKey(agents, agent)
+          if (!key || !agents[key]) return { content: `Error: Sub-agent '${agent}' not found.` }
 
-          const sid = registry[agent].sessionID
-          await removeFlareEntry(headSessionID, sid)
-          delete registry[agent]
-          await saveAgents(registry)
+          const sid = agents[key].sessionID
+          const displayId = agents[key].id
+
+          await updateHeadAgents(headSessionID, current => {
+            delete current[key]
+            return current
+          })
+
+          await updateIndex(idx => {
+            delete idx.bySession[sid]
+            return idx
+          })
 
           try {
             await ctx.session.remove({ sessionID: sid })
           } catch {}
 
-          return { content: `Successfully deleted sub-agent [${agent}] and removed session [${sid}].` }
+          return { content: `Successfully deleted sub-agent [${displayId}] and removed session [${sid}].` }
         }
 
         if (action === "send") {
@@ -202,23 +228,18 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
             return { content: "Error: 'agent', 'task', and 'message' are all required for action='send'." }
           }
 
-          const target = await getOrCreateAgentSession(agent)
+          const target = await getOrCreateAgentSession(headSessionID, agent)
+          const agentKey = target.id.toLowerCase()
           let cwd = path.resolve(rootDir, target.workingDirectory || ".")
 
           if (workingDirectory) {
             const abs = path.resolve(rootDir, workingDirectory)
             cwd = abs
-            const registry = await getAgents()
-            if (registry[agent]) {
-              registry[agent].workingDirectory = abs
-              await saveAgents(registry)
-            }
             try {
               await fs.mkdir(abs, { recursive: true })
               await ctx.session.move({ sessionID: target.sessionID, directory: abs })
             } catch {}
           } else {
-            // Reconcile with the session's actual live directory before dispatching
             try {
               const sess = await ctx.session.get({ sessionID: target.sessionID })
               const live = sess?.directory || sess?.location?.directory
@@ -228,12 +249,16 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
             } catch {}
           }
 
-          await updateFlareEntry(headSessionID, {
-            session: target.sessionID,
-            name: agent,
-            cwd,
-            status: "running",
-            task
+          await updateHeadAgents(headSessionID, current => {
+            const k = findAgentKey(current, target.id) || agentKey
+            if (!current[k]) return null
+            current[k] = {
+              ...current[k],
+              workingDirectory: cwd,
+              status: "running",
+              task
+            }
+            return current
           })
 
           if (taskFilePath) {
@@ -243,12 +268,6 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
           }
 
           const promptPayload = `<agent id="main" task="${task}">\n${message}\n</agent>`
-          await setAgentStatus(
-            agent,
-            { sessionID: target.sessionID, task, status: "running", startedAt: Date.now() },
-            headSessionID
-          )
-
           try {
             await ctx.session.prompt({ sessionID: target.sessionID, text: promptPayload })
           } catch {
@@ -259,7 +278,7 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
             })
           }
 
-          const taskInfo: ActiveTaskInfo = { mainSessionID: headSessionID || "", agentId: agent, task }
+          const taskInfo: ActiveTaskInfo = { mainSessionID: headSessionID, agentId: target.id, task }
           activeTasks.set(target.sessionID, taskInfo)
 
           const monitorTask = async () => {
@@ -273,7 +292,7 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
           void monitorTask()
 
           return {
-            content: `[status: running] Task "${task}" dispatched to sub-agent [${agent}]. When the sub-agent finishes, you will be automatically triggered with its completion block.`
+            content: `[status: running] Task "${task}" dispatched to sub-agent [${target.id}]. When the sub-agent finishes, you will be automatically triggered with its completion block.`
           }
         }
 
@@ -282,7 +301,7 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
             return { content: "Error: 'agent' and 'question' are required for action='btw'." }
           }
 
-          const target = await getOrCreateAgentSession(agent)
+          const target = await getOrCreateAgentSession(headSessionID, agent)
           let answer = ""
           try {
             const gen = await ctx.session.generate({
@@ -293,7 +312,7 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
           } catch {
             try {
               const gen = await ctx.experimental?.generate?.text?.({
-                prompt: `You are sub-agent [${agent.toUpperCase()}]. Context: ${target.role}. Question: ${question}`
+                prompt: `You are sub-agent [${target.id.toUpperCase()}]. Context: ${target.role}. Question: ${question}`
               })
               answer = gen?.text || "No response received."
             } catch (e: any) {
@@ -301,15 +320,17 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
             }
           }
 
-          return { content: `[/btw answer from ${agent}]:\n${answer}` }
+          return { content: `[/btw answer from ${target.id}]:\n${answer}` }
         }
 
         if (action === "interrupt") {
           if (!agent) return { content: "Error: 'agent' identifier is required for action='interrupt'." }
-          const registry = await getAgents()
-          if (!registry[agent]) return { content: `Error: Sub-agent '${agent}' not found.` }
+          const agents = await readHeadAgents(headSessionID)
+          const key = findAgentKey(agents, agent)
+          if (!key || !agents[key]) return { content: `Error: Sub-agent '${agent}' not found.` }
 
-          const sid = registry[agent].sessionID
+          const sid = agents[key].sessionID
+          const displayId = agents[key].id
           const activeInfo = activeTasks.get(sid)
           activeTasks.delete(sid)
 
@@ -318,7 +339,7 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
           } catch {}
 
           await setAgentStatus(
-            agent,
+            displayId,
             { sessionID: sid, task: activeInfo?.task, status: "interrupted", finishedAt: Date.now() },
             headSessionID
           )
@@ -335,7 +356,7 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
                 const isAssistant =
                   m?.role === "assistant" ||
                   m?.author === "assistant" ||
-                  m?.agent === agent ||
+                  m?.agent === displayId ||
                   m?.type === "assistant"
                 if (!isAssistant) continue
 
@@ -366,7 +387,7 @@ export async function registerAgentbusTool(deps: ToolDeps): Promise<void> {
             }
           } catch {}
 
-          const sections: string[] = [`Interrupted sub-agent [${agent}] (Session: ${sid}).`]
+          const sections: string[] = [`Interrupted sub-agent [${displayId}] (Session: ${sid}).`]
           if (lastThinking) sections.push(`Last Thinking:\n${lastThinking}`)
           if (lastTool) sections.push(`Last Tool Call:\n${lastTool}`)
           if (!lastThinking && !lastTool && lastText) sections.push(`Last Output:\n${lastText}`)

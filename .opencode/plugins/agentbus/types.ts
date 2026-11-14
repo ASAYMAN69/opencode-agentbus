@@ -5,14 +5,26 @@ export interface AgentRegistryEntry {
   workingDirectory: string
   writeScope: string[]
   skills: string[]
+  status?: string
+  task?: string
+  finishedAt?: number
+}
+
+export type AgentbusIndexSession =
+  | { kind: "main"; headId: string; cwd: string }
+  | { kind: "sub"; headId: string; key: string }
+
+export interface AgentbusIndex {
+  byCwd: Record<string, string>
+  bySession: Record<string, AgentbusIndexSession>
 }
 
 export interface FlareEntry {
-  session: string  // sub-agent session ID
-  name: string     // agent name (e.g., "frontend", "backend")
-  cwd: string      // current working directory
-  status: string   // e.g., "idle" | "running" | "completed" | "interrupted"
-  task?: string    // current or last task description
+  session: string
+  name: string
+  cwd: string
+  status: string
+  task?: string
 }
 
 export interface MapEntry {

@@ -1,22 +1,33 @@
 import * as fs from "node:fs/promises"
 import * as os from "node:os"
 import * as path from "node:path"
-import type { FlareEntry, MapEntry } from "./types.ts"
+import { DEFAULT_AGENTS } from "./prompts.ts"
+import type {
+  AgentbusIndex,
+  AgentbusIndexSession,
+  AgentRegistryEntry,
+  FlareEntry,
+  MapEntry
+} from "./types.ts"
 
 export function getAgentbusDir(): string {
   return path.join(os.homedir(), ".agents", ".agentbus")
 }
 
-export function getSessionDir(sessionID: string): string {
-  return path.join(getAgentbusDir(), sessionID)
+export function getIndexPath(): string {
+  return path.join(getAgentbusDir(), "index.json")
 }
 
-export function getFlarePath(sessionID: string): string {
-  return path.join(getSessionDir(sessionID), "flare.json")
+export function getHeadsDir(): string {
+  return path.join(getAgentbusDir(), "heads")
 }
 
-export function getMapPath(): string {
-  return path.join(getAgentbusDir(), "map.json")
+export function getHeadDir(headId: string): string {
+  return path.join(getHeadsDir(), headId)
+}
+
+export function getHeadAgentsPath(headId: string): string {
+  return path.join(getHeadDir(headId), "agents.json")
 }
 
 export function getInitPromptPath(): string {
@@ -28,19 +39,19 @@ export function getInitActionPath(): string {
 }
 
 let writeSeq = 0
-const flareLocks = new Map<string, Promise<unknown>>()
-let mapLock: Promise<unknown> = Promise.resolve()
+let indexLock: Promise<unknown> = Promise.resolve()
+const headLocks = new Map<string, Promise<unknown>>()
 
-function withFlareLock<T>(sessionID: string, fn: () => Promise<T>): Promise<T> {
-  const prev = flareLocks.get(sessionID) ?? Promise.resolve()
-  const next = prev.then(fn, fn)
-  flareLocks.set(sessionID, next.catch(() => {}))
+function withIndexLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = indexLock.then(fn, fn)
+  indexLock = next.catch(() => {})
   return next
 }
 
-function withMapLock<T>(fn: () => Promise<T>): Promise<T> {
-  const next = mapLock.then(fn, fn)
-  mapLock = next.catch(() => {})
+function withHeadLock<T>(headId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = headLocks.get(headId) ?? Promise.resolve()
+  const next = prev.then(fn, fn)
+  headLocks.set(headId, next.catch(() => {}))
   return next
 }
 
@@ -75,92 +86,152 @@ async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
   await renameWithRetry(tmpPath, filePath)
 }
 
-export async function readFlare(sessionID: string): Promise<FlareEntry[]> {
+function emptyIndex(): AgentbusIndex {
+  return { byCwd: {}, bySession: {} }
+}
+
+/** Migrates legacy map.json + <headId>/flare.json into index.json + heads/<headId>/agents.json once. */
+export async function migrateLegacyStoreIfNeeded(): Promise<AgentbusIndex> {
   try {
-    const content = await fs.readFile(getFlarePath(sessionID), "utf-8")
-    const parsed = JSON.parse(content)
-    return Array.isArray(parsed) ? parsed : []
-  } catch {
-    return []
-  }
-}
-
-export async function writeFlare(sessionID: string, entries: FlareEntry[]): Promise<void> {
-  return withFlareLock(sessionID, () => atomicWriteJson(getFlarePath(sessionID), entries))
-}
-
-export async function updateFlare(
-  sessionID: string,
-  updater: (entries: FlareEntry[]) => FlareEntry[] | null
-): Promise<void> {
-  return withFlareLock(sessionID, async () => {
-    const entries = await readFlare(sessionID)
-    const next = updater(entries)
-    if (next !== null) {
-      await atomicWriteJson(getFlarePath(sessionID), next)
+    const raw = await fs.readFile(getIndexPath(), "utf-8")
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed.byCwd === "object" && typeof parsed.bySession === "object") {
+      return parsed as AgentbusIndex
     }
-  })
-}
+  } catch {}
 
-export async function updateFlareEntry(
-  sessionID: string,
-  entry: Partial<FlareEntry> & { session: string; name: string; cwd: string }
-): Promise<void> {
-  return updateFlare(sessionID, entries => {
-    const idx = entries.findIndex(e => e.session === entry.session)
-    if (idx >= 0) {
-      entries[idx] = {
-        ...entries[idx],
-        ...entry,
-        status: entry.status ?? entries[idx].status ?? "idle"
+  const index = emptyIndex()
+  const baseDir = getAgentbusDir()
+
+  let mapEntries: MapEntry[] = []
+  try {
+    const mapRaw = await fs.readFile(path.join(baseDir, "map.json"), "utf-8")
+    const parsed = JSON.parse(mapRaw)
+    if (Array.isArray(parsed)) mapEntries = parsed
+  } catch {}
+
+  for (const m of mapEntries) {
+    if (!m?.sessionId || !m?.workingDirectory) continue
+    const normCwd = normalizeDirPath(m.workingDirectory)
+    index.byCwd[normCwd] = m.sessionId
+    index.bySession[m.sessionId] = {
+      kind: "main",
+      headId: m.sessionId,
+      cwd: normCwd
+    }
+
+    let flareEntries: FlareEntry[] = []
+    try {
+      const flareRaw = await fs.readFile(path.join(baseDir, m.sessionId, "flare.json"), "utf-8")
+      const parsed = JSON.parse(flareRaw)
+      if (Array.isArray(parsed)) flareEntries = parsed
+    } catch {}
+
+    const agents: Record<string, AgentRegistryEntry> = {}
+    for (const f of flareEntries) {
+      if (!f?.session || !f?.name) continue
+      const key = f.name.toLowerCase()
+      const template = DEFAULT_AGENTS[key] || DEFAULT_AGENTS[f.name]
+      agents[key] = {
+        id: f.name,
+        sessionID: f.session,
+        role: template?.role || `Specialized sub-agent: ${f.name}`,
+        workingDirectory: f.cwd || normCwd,
+        writeScope: template?.writeScope || [`${f.name}/**`],
+        skills: template?.skills || [],
+        status: f.status || "idle",
+        ...(f.task ? { task: f.task } : {})
       }
-    } else {
-      entries.push({
-        ...entry,
-        status: entry.status ?? "idle"
-      })
     }
-    return entries
+
+    for (const [key, entry] of Object.entries(agents)) {
+      index.bySession[entry.sessionID] = {
+        kind: "sub",
+        headId: m.sessionId,
+        key
+      }
+    }
+
+    await atomicWriteJson(getHeadAgentsPath(m.sessionId), agents)
+  }
+
+  if (Object.keys(index.byCwd).length > 0 || Object.keys(index.bySession).length > 0) {
+    await atomicWriteJson(getIndexPath(), index)
+  }
+  return index
+}
+
+export async function readIndex(): Promise<AgentbusIndex> {
+  try {
+    const raw = await fs.readFile(getIndexPath(), "utf-8")
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed.byCwd === "object" && typeof parsed.bySession === "object") {
+      return parsed as AgentbusIndex
+    }
+  } catch {}
+  return migrateLegacyStoreIfNeeded()
+}
+
+export async function updateIndex(
+  updater: (index: AgentbusIndex) => AgentbusIndex | null
+): Promise<AgentbusIndex> {
+  return withIndexLock(async () => {
+    const current = await readIndex()
+    const next = updater(current)
+    if (next !== null) {
+      await atomicWriteJson(getIndexPath(), next)
+      return next
+    }
+    return current
   })
 }
 
-export async function removeFlareEntry(sessionID: string, subAgentSessionID: string): Promise<void> {
-  return updateFlare(sessionID, entries => entries.filter(e => e.session !== subAgentSessionID))
+export async function resolveSession(sessionID: string): Promise<AgentbusIndexSession | undefined> {
+  if (!sessionID) return undefined
+  const index = await readIndex()
+  return index.bySession[sessionID]
 }
 
-export async function isHeadSession(sessionID: string): Promise<boolean> {
-  try {
-    const stat = await fs.stat(getSessionDir(sessionID))
-    return stat.isDirectory()
-  } catch {
-    return false
+export async function getMainByCwd(cwd: string): Promise<string | undefined> {
+  if (!cwd) return undefined
+  const norm = normalizeDirPath(cwd)
+  const index = await readIndex()
+  if (index.byCwd[norm]) return index.byCwd[norm]
+  for (const [k, headId] of Object.entries(index.byCwd)) {
+    if (isSameDir(k, norm)) return headId
   }
+  return undefined
 }
 
-export async function readMap(): Promise<MapEntry[]> {
+export async function readHeadAgents(headId: string): Promise<Record<string, AgentRegistryEntry>> {
+  if (!headId) return {}
   try {
-    const content = await fs.readFile(getMapPath(), "utf-8")
-    const parsed = JSON.parse(content)
-    return Array.isArray(parsed) ? parsed : []
-  } catch {
-    return []
-  }
-}
-
-export async function writeMap(entries: MapEntry[]): Promise<void> {
-  return withMapLock(() => atomicWriteJson(getMapPath(), entries))
-}
-
-export async function upsertMapEntry(workingDirectory: string, sessionId: string): Promise<void> {
-  return withMapLock(async () => {
-    const entries = await readMap()
-    const idx = entries.findIndex(e => isSameDir(e.workingDirectory, workingDirectory))
-    if (idx >= 0) {
-      entries[idx].workingDirectory = workingDirectory
-      entries[idx].sessionId = sessionId
-    } else {
-      entries.push({ workingDirectory, sessionId })
+    const raw = await fs.readFile(getHeadAgentsPath(headId), "utf-8")
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, AgentRegistryEntry>
     }
-    await atomicWriteJson(getMapPath(), entries)
+  } catch {}
+  return {}
+}
+
+export async function updateHeadAgents(
+  headId: string,
+  updater: (agents: Record<string, AgentRegistryEntry>) => Record<string, AgentRegistryEntry> | null
+): Promise<Record<string, AgentRegistryEntry>> {
+  return withHeadLock(headId, async () => {
+    const current = await readHeadAgents(headId)
+    const next = updater(current)
+    if (next !== null) {
+      await atomicWriteJson(getHeadAgentsPath(headId), next)
+      return next
+    }
+    return current
   })
+}
+
+export function findAgentKey(agents: Record<string, AgentRegistryEntry>, agentId: string): string | undefined {
+  const lower = agentId.toLowerCase()
+  if (agents[lower]) return lower
+  return Object.keys(agents).find(k => k.toLowerCase() === lower || agents[k]?.id?.toLowerCase() === lower)
 }

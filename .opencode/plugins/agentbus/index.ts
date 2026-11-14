@@ -2,7 +2,17 @@ import * as fs from "node:fs/promises"
 import * as path from "node:path"
 import { createLifecycleManager } from "./lifecycle.ts"
 import { buildSubAgentInstructions, DEFAULT_AGENTS, STATIC_HEAD_SYSTEM_PROMPT } from "./prompts.ts"
-import { getAgentbusDir, getInitPromptPath, isHeadSession, isSameDir, readMap } from "./store.ts"
+import {
+  findAgentKey,
+  getAgentbusDir,
+  getInitPromptPath,
+  getMainByCwd,
+  migrateLegacyStoreIfNeeded,
+  readHeadAgents,
+  resolveSession,
+  updateHeadAgents,
+  updateIndex
+} from "./store.ts"
 import { registerAgentbusTool } from "./tool.ts"
 import type { AgentRegistryEntry } from "./types.ts"
 
@@ -11,129 +21,116 @@ export default {
   async setup(ctx: any) {
     const rootDir = ctx.location?.directory || process.cwd()
 
-    async function getHeadSessionID(): Promise<string | undefined> {
-      try {
-        const saved = await ctx.storage.get("head_session_id")
-        return typeof saved === "string" ? saved : undefined
-      } catch {
-        return undefined
-      }
-    }
+    // Ensure legacy map.json + flare.json are migrated on startup if index.json doesn't exist yet
+    await migrateLegacyStoreIfNeeded().catch(() => {})
 
-    async function setHeadSessionID(sessionID: string): Promise<void> {
-      await ctx.storage.set("head_session_id", sessionID)
-    }
-
-    let agentsLock: Promise<unknown> = Promise.resolve()
-    function withAgentsLock<T>(fn: () => Promise<T>): Promise<T> {
-      const next = agentsLock.then(fn, fn)
-      agentsLock = next.catch(() => {})
-      return next
-    }
-
-    async function getAgents(): Promise<Record<string, AgentRegistryEntry>> {
-      try {
-        return (await ctx.storage.get("agents")) || {}
-      } catch {
-        return {}
-      }
-    }
-
-    async function saveAgents(agents: Record<string, AgentRegistryEntry>): Promise<void> {
-      await ctx.storage.set("agents", agents)
+    async function findSubAgentEntry(sessionID: string): Promise<AgentRegistryEntry | undefined> {
+      const resolved = await resolveSession(sessionID)
+      if (!resolved || resolved.kind !== "sub") return undefined
+      const agents = await readHeadAgents(resolved.headId)
+      return agents[resolved.key] || Object.values(agents).find(a => a.sessionID === sessionID)
     }
 
     async function isSubAgentSession(sessionID: string): Promise<boolean> {
-      const registry = await getAgents()
-      return Object.values(registry).some(a => a.sessionID === sessionID)
+      const resolved = await resolveSession(sessionID)
+      return resolved?.kind === "sub"
     }
 
-    const lifecycle = createLifecycleManager({
-      ctx,
-      rootDir,
-      getHeadSessionID,
-      setHeadSessionID,
-      getAgents,
-      saveAgents
-    })
+    const lifecycle = createLifecycleManager({ ctx, rootDir })
 
     async function initSubAgentSession(
+      headSessionID: string,
       agentId: string,
       role?: string,
       workingDirectory?: string,
       writeScope?: string[]
     ): Promise<AgentRegistryEntry> {
-      return withAgentsLock(async () => {
-        const registry = await getAgents()
-        if (registry[agentId]) {
-          return registry[agentId]
-        }
-
-        const template = DEFAULT_AGENTS[agentId] || {
-          role: role || `Specialized sub-agent: ${agentId}`,
-          workingDirectory: workingDirectory || ".",
-          writeScope: writeScope || [`${agentId}/**`],
-          skills: []
-        }
-
-        const dirName = path.basename(rootDir) || rootDir
-        const session = await ctx.session.create({
-          title: `${agentId} | ${dirName}`
-        })
-
-        const resolvedCwd = path.resolve(rootDir, workingDirectory || template.workingDirectory || ".")
-        try {
-          await fs.mkdir(resolvedCwd, { recursive: true })
-          await ctx.session.move({ sessionID: session.id, directory: resolvedCwd })
-        } catch {}
-
-        const headId = await getHeadSessionID()
-        if (headId) {
-          try {
-            const headSession = await ctx.session.get({ sessionID: headId })
-            if (headSession?.model) {
-              await ctx.session.switchModel({
-                sessionID: session.id,
-                model: headSession.model
-              })
-            }
-          } catch (e) {
-            console.error("Failed to inherit model from head session:", e)
-          }
-        }
-
-        const entry: AgentRegistryEntry = {
-          id: agentId,
-          sessionID: session.id,
-          role: template.role,
-          workingDirectory: resolvedCwd,
-          writeScope: writeScope || template.writeScope,
-          skills: template.skills || []
-        }
-
-        registry[agentId] = entry
-        await saveAgents(registry)
-        await lifecycle.setAgentStatus(agentId, { sessionID: session.id, status: "idle" }, headId)
-
-        return entry
-      })
-    }
-
-    async function getOrCreateAgentSession(agentId: string): Promise<AgentRegistryEntry> {
-      const registry = await getAgents()
-      if (registry[agentId]) {
-        try {
-          const existing = await ctx.session.get({ sessionID: registry[agentId].sessionID })
-          if (existing) return registry[agentId]
-        } catch {}
-        delete registry[agentId]
-        await saveAgents(registry)
+      const agents = await readHeadAgents(headSessionID)
+      const existingKey = findAgentKey(agents, agentId)
+      if (existingKey && agents[existingKey]) {
+        return agents[existingKey]
       }
-      return initSubAgentSession(agentId)
+
+      const lowerKey = agentId.toLowerCase()
+      const template = DEFAULT_AGENTS[lowerKey] || DEFAULT_AGENTS[agentId] || {
+        role: role || `Specialized sub-agent: ${agentId}`,
+        workingDirectory: workingDirectory || ".",
+        writeScope: writeScope || [`${agentId}/**`],
+        skills: []
+      }
+
+      const dirName = path.basename(rootDir) || rootDir
+      const session = await ctx.session.create({
+        title: `${agentId} | ${dirName}`
+      })
+
+      const resolvedCwd = path.resolve(rootDir, workingDirectory || template.workingDirectory || ".")
+      try {
+        await fs.mkdir(resolvedCwd, { recursive: true })
+        await ctx.session.move({ sessionID: session.id, directory: resolvedCwd })
+      } catch {}
+
+      if (headSessionID) {
+        try {
+          const headSession = await ctx.session.get({ sessionID: headSessionID })
+          if (headSession?.model) {
+            await ctx.session.switchModel({
+              sessionID: session.id,
+              model: headSession.model
+            })
+          }
+        } catch (e) {
+          console.error("Failed to inherit model from head session:", e)
+        }
+      }
+
+      const entry: AgentRegistryEntry = {
+        id: agentId,
+        sessionID: session.id,
+        role: template.role,
+        workingDirectory: resolvedCwd,
+        writeScope: writeScope || template.writeScope,
+        skills: template.skills || [],
+        status: "idle"
+      }
+
+      await updateHeadAgents(headSessionID, current => {
+        current[lowerKey] = entry
+        return current
+      })
+
+      await updateIndex(idx => {
+        idx.bySession[session.id] = {
+          kind: "sub",
+          headId: headSessionID,
+          key: lowerKey
+        }
+        return idx
+      })
+
+      return entry
     }
 
-    lifecycle.subscribeEvents()
-    lifecycle.startInitActionPoller()
+    async function getOrCreateAgentSession(headSessionID: string, agentId: string): Promise<AgentRegistryEntry> {
+      const agents = await readHeadAgents(headSessionID)
+      const existingKey = findAgentKey(agents, agentId)
+      if (existingKey && agents[existingKey]) {
+        const entry = agents[existingKey]
+        try {
+          const existing = await ctx.session.get({ sessionID: entry.sessionID })
+          if (existing) return entry
+        } catch {}
+        await updateHeadAgents(headSessionID, current => {
+          delete current[existingKey]
+          return current
+        })
+        await updateIndex(idx => {
+          delete idx.bySession[entry.sessionID]
+          return idx
+        })
+      }
+      return initSubAgentSession(headSessionID, agentId)
+    }
 
     if (ctx.command?.transform) {
       await ctx.command.transform((cmdEditor: any) => {
@@ -147,7 +144,7 @@ export default {
             if (await isSubAgentSession(sessionID)) {
               await ctx.session.synthetic({
                 sessionID,
-                text: "Error: Sub-agent sessions are permanently forbidden from executing agentbus-init."
+                text: "Error: Sub-agent sessions cannot execute agentbus-init."
               })
               return
             }
@@ -163,26 +160,8 @@ export default {
               userText = input.text.replace(/^\/agentbus-init\s*/i, "").trim()
             }
 
-            const mapEntries = await readMap()
-            const existing = mapEntries.find(e => isSameDir(e.workingDirectory, rootDir))
-
-            if (existing?.sessionId === sessionID) {
-              if (userText) {
-                await ctx.session.prompt({
-                  sessionID,
-                  text: userText,
-                  delivery: input?.delivery || "steer"
-                })
-              } else {
-                await ctx.session.synthetic({
-                  sessionID,
-                  text: "AgentBus: This session is already initialized as the HEAD coordinator."
-                })
-              }
-              return
-            }
-
-            if (existing?.sessionId && existing.sessionId !== sessionID) {
+            const existingHeadId = await getMainByCwd(rootDir)
+            if (existingHeadId) {
               await fs.mkdir(getAgentbusDir(), { recursive: true })
               const promptPath = getInitPromptPath()
               const tmpPath = `${promptPath}.tmp.${process.pid}.${Date.now()}`
@@ -193,7 +172,7 @@ export default {
                     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
                     workingDirectory: rootDir,
                     newSessionId: sessionID,
-                    prevSessionId: existing.sessionId,
+                    prevSessionId: existingHeadId,
                     userText,
                     delivery: input?.delivery || "steer"
                   },
@@ -213,11 +192,11 @@ export default {
     }
 
     const injectInstructions = async (event: any) => {
-      const isMain = event.sessionID ? await isHeadSession(event.sessionID) : false
-      if (isMain) {
+      const resolved = event.sessionID ? await resolveSession(event.sessionID) : undefined
+      if (resolved?.kind === "main") {
         event.system = event.system || []
         const exists = event.system.some(
-          (p: any) => p.text && p.text.includes("=== AGENTBUS HEAD COORDINATOR MODE ===")
+          (p: any) => p?.text && p.text.includes("=== AGENTBUS HEAD COORDINATOR MODE ===")
         )
         if (!exists) {
           event.system.push({ type: "text", text: STATIC_HEAD_SYSTEM_PROMPT })
@@ -225,15 +204,16 @@ export default {
         return
       }
 
-      const registry = await getAgents()
-      const subAgent = Object.values(registry).find(a => a.sessionID === event.sessionID)
-      if (subAgent) {
+      if (resolved?.kind === "sub") {
+        const subAgent = await findSubAgentEntry(event.sessionID)
+        if (!subAgent) return
+        const subPrompt = await buildSubAgentInstructions(subAgent)
         event.system = event.system || []
         const exists = event.system.some(
-          (p: any) => p.text && p.text.includes(`persistent sub-agent: [${subAgent.id.toUpperCase()}]`)
+          (p: any) => p?.text && p.text.includes(`You are a persistent sub-agent: [${subAgent.id.toUpperCase()}].`)
         )
         if (!exists) {
-          event.system.push({ type: "text", text: await buildSubAgentInstructions(subAgent) })
+          event.system.push({ type: "text", text: subPrompt })
         }
       }
     }
@@ -250,8 +230,6 @@ export default {
     await registerAgentbusTool({
       ctx,
       rootDir,
-      getAgents,
-      saveAgents,
       initSubAgentSession,
       getOrCreateAgentSession,
       activeTasks: lifecycle.activeTasks,
@@ -259,6 +237,7 @@ export default {
       handleSubAgentFinished: lifecycle.handleSubAgentFinished
     })
 
-    return () => {}
+    lifecycle.startInitActionPoller()
+    lifecycle.subscribeEvents()
   }
 }

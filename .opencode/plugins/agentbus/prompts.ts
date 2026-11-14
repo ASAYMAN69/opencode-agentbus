@@ -100,10 +100,14 @@ export async function loadSkillsIndex(skillNames: string[]): Promise<string> {
 
 export async function buildSubAgentInstructions(agent: AgentRegistryEntry): Promise<string> {
   const skillsIndex = await loadSkillsIndex(agent.skills || [])
+  const writeScopeText =
+    Array.isArray(agent.writeScope) && agent.writeScope.length > 0
+      ? agent.writeScope.join(", ")
+      : `${agent.id}/**`
   return `You are a persistent sub-agent: [${agent.id.toUpperCase()}].
-Role: ${agent.role}
+Role: ${agent.role || agent.id}
 Working Directory: ${agent.workingDirectory}
-Write Scope: ${agent.writeScope.join(", ")}
+Write Scope: ${writeScopeText}
 
 ${skillsIndex}
 ### Execution & Reporting Rules:

@@ -41,7 +41,11 @@ export default Plugin.define({
       return process.platform === "win32" ? resolved.toLowerCase() : resolved
     }
 
-    const syncLiveDirectories = (flares: Map<string, FlareEntry>, heads: Set<string>) => {
+    const syncLiveDirectories = (
+      flares: Map<string, FlareEntry>,
+      heads: Set<string>,
+      headDirs: Map<string, string>
+    ) => {
       // Check sub-agent directories from TUI live session cache
       for (const [sid, entry] of flares.entries()) {
         const liveDir = context.data?.session?.get?.(sid)?.directory
@@ -53,29 +57,21 @@ export default Plugin.define({
         }
       }
       // Check main agent directories from TUI live session cache
-      try {
-        const mapPath = path.join(agentbusDir, "map.json")
-        if (fs.existsSync(mapPath)) {
-          const mapEntries = JSON.parse(fs.readFileSync(mapPath, "utf-8"))
-          if (Array.isArray(mapEntries)) {
-            for (const headId of heads) {
-              const liveDir = context.data?.session?.get?.(headId)?.directory
-              const mapEntry = mapEntries.find((m: any) => m?.sessionId === headId)
-              if (
-                typeof liveDir === "string" &&
-                liveDir &&
-                mapEntry?.workingDirectory &&
-                normDir(liveDir) !== normDir(mapEntry.workingDirectory)
-              ) {
-                if (lastSyncedDirs.get(headId) !== normDir(liveDir)) {
-                  lastSyncedDirs.set(headId, normDir(liveDir))
-                  writeInitAction({ action: "sync_dir", sessionID: headId, directory: liveDir })
-                }
-              }
-            }
+      for (const headId of heads) {
+        const liveDir = context.data?.session?.get?.(headId)?.directory
+        const recordedDir = headDirs.get(headId)
+        if (
+          typeof liveDir === "string" &&
+          liveDir &&
+          recordedDir &&
+          normDir(liveDir) !== normDir(recordedDir)
+        ) {
+          if (lastSyncedDirs.get(headId) !== normDir(liveDir)) {
+            lastSyncedDirs.set(headId, normDir(liveDir))
+            writeInitAction({ action: "sync_dir", sessionID: headId, directory: liveDir })
           }
         }
-      } catch {}
+      }
     }
 
     const openSubAgentTab = (sessionID: string) => {
@@ -184,11 +180,17 @@ export default Plugin.define({
         try {
           if (fs.existsSync(promptPath)) {
             const raw = fs.readFileSync(promptPath, "utf-8")
-            try {
-              fs.unlinkSync(promptPath)
-            } catch {}
             const parsed = JSON.parse(raw) as InitPromptData
-            if (parsed?.prevSessionId && parsed?.newSessionId) {
+            const curSid = context.ui?.router?.current?.()?.sessionID
+            const curDir = curSid ? context.data?.session?.get?.(curSid)?.directory : undefined
+            const tuiDir = curDir || context.directory || context.data?.path?.directory || process.cwd()
+            const matchesTui =
+              (curSid && curSid === parsed?.newSessionId) ||
+              (parsed?.workingDirectory && tuiDir && normDir(tuiDir) === normDir(parsed.workingDirectory))
+            if (matchesTui && parsed?.prevSessionId && parsed?.newSessionId) {
+              try {
+                fs.unlinkSync(promptPath)
+              } catch {}
               void handleInitPrompt(parsed)
             }
           }
@@ -197,22 +199,59 @@ export default Plugin.define({
       const nextHeads = new Set<string>()
       const nextHeadFlares = new Map<string, FlareEntry[]>()
       const nextFlares = new Map<string, FlareEntry>()
+      const headDirs = new Map<string, string>()
+
       try {
-        const entries = fs.readdirSync(agentbusDir, { withFileTypes: true })
-        for (const entry of entries) {
-          if (entry.isDirectory()) {
+        const indexPath = path.join(agentbusDir, "index.json")
+        if (fs.existsSync(indexPath)) {
+          const idx = JSON.parse(fs.readFileSync(indexPath, "utf-8"))
+          if (idx?.bySession && typeof idx.bySession === "object") {
+            for (const [sid, info] of Object.entries<any>(idx.bySession)) {
+              if (info?.kind === "main") {
+                const headId = info.headId || sid
+                nextHeads.add(headId)
+                if (typeof info.cwd === "string" && info.cwd) {
+                  headDirs.set(headId, info.cwd)
+                }
+              }
+            }
+          }
+          if (idx?.byCwd && typeof idx.byCwd === "object") {
+            for (const [cwd, headId] of Object.entries<any>(idx.byCwd)) {
+              if (typeof headId === "string" && headId) {
+                nextHeads.add(headId)
+                if (!headDirs.has(headId)) headDirs.set(headId, cwd)
+              }
+            }
+          }
+        }
+      } catch {}
+
+      const headsDir = path.join(agentbusDir, "heads")
+      try {
+        if (fs.existsSync(headsDir)) {
+          const entries = fs.readdirSync(headsDir, { withFileTypes: true })
+          for (const entry of entries) {
+            if (!entry.isDirectory()) continue
             const headId = entry.name
             nextHeads.add(headId)
-            const flarePath = path.join(agentbusDir, entry.name, "flare.json")
+            const agentsPath = path.join(headsDir, headId, "agents.json")
             try {
-              const raw = fs.readFileSync(flarePath, "utf-8")
+              const raw = fs.readFileSync(agentsPath, "utf-8")
               const parsed = JSON.parse(raw)
-              if (Array.isArray(parsed)) {
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
                 const validEntries: FlareEntry[] = []
-                for (const item of parsed) {
-                  if (item && typeof item.session === "string" && typeof item.name === "string") {
-                    validEntries.push(item)
-                    nextFlares.set(item.session, item)
+                for (const item of Object.values<any>(parsed)) {
+                  if (item && typeof item.sessionID === "string" && typeof item.id === "string") {
+                    const fe: FlareEntry = {
+                      session: item.sessionID,
+                      name: item.id,
+                      cwd: item.workingDirectory || ".",
+                      status: item.status || "idle",
+                      task: item.task
+                    }
+                    validEntries.push(fe)
+                    nextFlares.set(fe.session, fe)
                   }
                 }
                 nextHeadFlares.set(headId, validEntries)
@@ -225,13 +264,37 @@ export default Plugin.define({
       setHeadSessions(nextHeads)
       setHeadFlares(nextHeadFlares)
       setFlareMap(nextFlares)
-      syncLiveDirectories(nextFlares, nextHeads)
+      syncLiveDirectories(nextFlares, nextHeads, headDirs)
 
-      for (const sid of nextFlares.keys()) {
-        if (!knownSubSessions.has(sid)) {
-          knownSubSessions.add(sid)
-          if (!isInitialRead) {
-            openSubAgentTab(sid)
+      const currentSid = context.ui?.router?.current?.()?.sessionID
+      const currentSessionDir = currentSid ? context.data?.session?.get?.(currentSid)?.directory : undefined
+      const localDir = context.directory || context.data?.path?.directory || process.cwd()
+
+      const isLocalHead = (headId: string, entries: FlareEntry[]): boolean => {
+        const mainDir = headDirs.get(headId) || context.data?.session?.get?.(headId)?.directory
+        if (currentSid) {
+          if (currentSid === headId) return true
+          if (entries.some((e) => e.session === currentSid)) return true
+          if (currentSessionDir && mainDir) {
+            return normDir(currentSessionDir) === normDir(mainDir)
+          }
+          return false
+        }
+        if (localDir && mainDir) {
+          return normDir(localDir) === normDir(mainDir)
+        }
+        return false
+      }
+
+      for (const [headId, entries] of nextHeadFlares.entries()) {
+        const shouldOpenForHead = !isInitialRead && isLocalHead(headId, entries)
+        for (const item of entries) {
+          const sid = item.session
+          if (!knownSubSessions.has(sid)) {
+            knownSubSessions.add(sid)
+            if (shouldOpenForHead) {
+              openSubAgentTab(sid)
+            }
           }
         }
       }
@@ -244,15 +307,17 @@ export default Plugin.define({
     let watcher: fs.FSWatcher | undefined
     const subWatchers = new Map<string, fs.FSWatcher>()
     const syncSubWatchers = () => {
+      const headsDir = path.join(agentbusDir, "heads")
       try {
-        const entries = fs.readdirSync(agentbusDir, { withFileTypes: true })
+        if (!fs.existsSync(headsDir)) return
+        const entries = fs.readdirSync(headsDir, { withFileTypes: true })
         const activeDirs = new Set<string>()
         for (const entry of entries) {
           if (entry.isDirectory()) {
             activeDirs.add(entry.name)
             if (!subWatchers.has(entry.name)) {
               try {
-                const subWatcher = fs.watch(path.join(agentbusDir, entry.name), (_ev, fname) => {
+                const subWatcher = fs.watch(path.join(headsDir, entry.name), (_ev, fname) => {
                   if (!fname || !String(fname).includes(".tmp.")) {
                     readData()
                   }
