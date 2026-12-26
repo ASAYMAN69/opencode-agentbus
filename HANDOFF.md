@@ -55,17 +55,30 @@ Restricted to the active HEAD coordinator session. Actions:
 
 | Action | Parameters | Description |
 |---|---|---|
-| `send` | `agent`, `task`, `message`, `taskFilePath?` | Shoot-and-forget task dispatch. Wraps instructions in `<agent id="main" task="...">`. Returns `[status: running]`. Auto-notifies main on completion. |
+| `send` | `agent`, `task`, `message`, `taskFilePath?`, `files?`, `skills?`, model/effort/mode cfg? | Shoot-and-forget task dispatch. Wraps instructions in `<agent id="main" task="...">`. Returns `[status: running]`. Auto-notifies main on completion. `files` are attached as `file://` URIs (≤20 MB, binary ok if the model supports media input); `skills` are @-skill attachments. Optional `modelID`/`providerID`/`modelRef`/`effort`/`mode` are applied before dispatch. |
 | `btw` | `agent`, `question` | Ephemeral inquiry (`/btw`). Asks the sub-agent a question without recording it in the conversation history. Returns the answer immediately. |
-| `create` | `agent`, `role?`, `workingDirectory?`, `writeScope?` | Provisions a new persistent sub-agent session. Inherits the HEAD model/provider and posts an initial banner. |
-| `rename` | `agent`, `newName` | Renames an agent and updates session title. |
+| `create` | `agent`, `role?`, `workingDirectory?`, `writeScope?`, model/effort/mode cfg? | Provisions a new persistent sub-agent session. Inherits the HEAD model (incl. variant) unless cfg fields (`modelID`/`providerID`/`modelRef`/`effort`/`mode`) are passed. |
+| `rename` | `agent`, `newName` | Renames an agent, updates the session title, and re-keys the registry/index. |
 | `delete` | `agent` | Removes the sub-agent session, cleans up storage, active tasks, and status. |
-| `list` | None | Returns JSON roster of active sub-agents, their session IDs, roles, and write scopes. |
+| `interrupt` | `agent` | Interrupts a running sub-agent; returns its last thinking/tool call. |
+| `list` | None | Returns JSON roster of active sub-agents with live model/provider, effort (variant), agent mode, session IDs, roles, and write scopes. |
+| `configure` | `agent`, +≥1 of `modelID`/`providerID`/`modelRef`/`effort`/`mode` | Partially changes a sub-agent's model/provider/effort/agent-mode; unspecified fields keep current values. Returns before→after. |
+| `models` | `query?`, `providerID?`, `limit?`, `offset?`, `refresh?` | Searchable paged model catalogue (slim: provider, id, name, effort variants, input caps). |
+| `modes` | `query?`, `limit?`, `offset?`, `refresh?` | Searchable paged agent-mode catalogue (`plan`, `build`, `general`, `explore`, …). |
+| `commands` | `query?`, `kind?` (`all`/`command`/`skill`), `limit?`, `offset?`, `refresh?` | Unified slash-command + @-skill catalogue, incl. custom/plugin entries; updates automatically as skills are installed. |
+| `command` | `agent`, `name`, `text?`, `files?`, `skills?` | Sends a custom command (or @-skill prompt when the name matches a skill) to a sub-agent; monitored like `send`. |
+| `fork` | `agent`, `newName?`, `before?` | Forks the session and registers it as a new managed sub-agent inheriting model/effort/mode/cwd. |
+| `export` | `agent`, `outputPath?` | Writes the full transcript JSON to disk (default `AGENTS/EXPORTS/<agent>.json`); returns path + counts only. |
+| `compact` | `agent` | Queues context compaction for the sub-agent (interrupt first if busy); monitored like `send`. |
+| `answer` | `agent`, `answers` (fieldKey→value object), `formID?` | Answers a sub-agent's pending question raised via its question tool (forwarded to MAIN as a `status="question"` notification with field keys/options); the sub-agent unblocks and continues the same task. |
+
+**Catalogue (`catalog.ts`)**: `models`/`modes`/`commands` are backed by authenticated in-process HTTP fetches to the local service (`service.json` Basic auth) with **explicit `location[directory]`** — plugin ctx getters (`ctx.command.list()`) are truncated to config-registered entries and must not be used. Results are merged (commands + skills), cached in memory for 60 s (invalidated on `command.updated`/`skill.updated`/`model.updated`/`agent.updated` events, or `refresh:true`), fuzzy-searched, and paged (`limit` default 20/max 100). **Effort = model variant** (`Model.Ref.variant`), validated against the model's `variants[]`. Snapshot fields (`providerID`/`modelID`/`variant`/`agentMode`) live on each registry entry; the live session remains authoritative.
 
 ### C. System Instruction Injection & Prefix Caching
 - **HEAD Coordinator**:
   - `STATIC_HEAD_SYSTEM_PROMPT` is 100% static and immutable to maximize LLM prompt-cache hits across turns.
   - Injected dynamically at the tail of `event.system` via `ctx.session.hook("context")` and `hook("compaction")`.
+  - **Scoping guarantee**: the prompt (and queued sub-agent notifications) is appended **only** to sessions registered in `index.json` by `/agentbus-init` (`kind: "main"` with `headId` === the session's own ID). Normal sessions — including new sessions in the same cwd, forks of a MAIN, and OpenCode-internal sessions — receive no AgentBus system text at all. Sub-agent instructions are likewise injected only for `kind: "sub"` entries whose registry `sessionID` exactly matches the running session.
 - **Sub-Agents**:
   - Dynamically resolved from `agent_registry` in KV storage.
   - Injected via `ctx.session.hook("context")` and `hook("compaction")`.

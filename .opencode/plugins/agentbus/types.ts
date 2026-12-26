@@ -8,6 +8,12 @@ export interface AgentRegistryEntry {
   status?: string
   task?: string
   finishedAt?: number
+  // Snapshot of the sub-agent's live OpenCode configuration (session is authoritative;
+  // refreshed on list/configure/create/send). variant = effort level.
+  modelID?: string
+  providerID?: string
+  variant?: string
+  agentMode?: string
 }
 
 export type AgentbusIndexSession =
@@ -39,7 +45,8 @@ export interface ActiveTaskInfo {
 }
 
 export interface InitActionPayload {
-  action: "compact" | "new_remove" | "new_keep" | "sync_dir"
+  action: "compact" | "new_remove" | "new_keep" | "sync_dir" | "first_init"
+  id?: string
   prevSessionId?: string
   newSessionId?: string
   sessionID?: string

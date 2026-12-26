@@ -1,5 +1,7 @@
 import * as fs from "node:fs/promises"
+import * as os from "node:os"
 import * as path from "node:path"
+import { createCatalogue } from "./catalog.ts"
 import { createLifecycleManager } from "./lifecycle.ts"
 import { buildSubAgentInstructions, DEFAULT_AGENTS, STATIC_HEAD_SYSTEM_PROMPT } from "./prompts.ts"
 import {
@@ -13,7 +15,7 @@ import {
   updateHeadAgents,
   updateIndex
 } from "./store.ts"
-import { registerAgentbusTool } from "./tool.ts"
+import { applyAgentConfig, registerAgentbusTool, type SubAgentCreateOpts } from "./tool.ts"
 import type { AgentRegistryEntry } from "./types.ts"
 
 export default {
@@ -28,7 +30,9 @@ export default {
       const resolved = await resolveSession(sessionID)
       if (!resolved || resolved.kind !== "sub") return undefined
       const agents = await readHeadAgents(resolved.headId)
-      return agents[resolved.key] || Object.values(agents).find(a => a.sessionID === sessionID)
+      const byKey = agents[resolved.key]
+      if (byKey && byKey.sessionID === sessionID) return byKey
+      return Object.values(agents).find(a => a.sessionID === sessionID)
     }
 
     async function isSubAgentSession(sessionID: string): Promise<boolean> {
@@ -36,15 +40,63 @@ export default {
       return resolved?.kind === "sub"
     }
 
-    const lifecycle = createLifecycleManager({ ctx, rootDir })
+    const catalogue = createCatalogue({ rootDir })
+
+    // Install the orchestration skill from the plugin's own files into the
+    // OpenCode skills directory on load and remove it on unload. It is also
+    // shipped in the repo under skills/ for `npx skills add`.
+    async function installOrchestrationSkill(): Promise<() => Promise<void>> {
+      const pluginDir = (import.meta as any).dir || process.cwd()
+      const src = path.join(pluginDir, "skills", "agentbus-orchestration", "SKILL.md")
+      const dstDir = path.join(os.homedir(), ".config", "opencode", "skills", "agentbus-orchestration")
+      const dst = path.join(dstDir, "SKILL.md")
+      let content = ""
+      try {
+        content = await fs.readFile(src, "utf-8")
+      } catch {
+        return async () => {}
+      }
+      const ensure = async () => {
+        try {
+          if (!content) content = await fs.readFile(src, "utf-8")
+          let existing = ""
+          try {
+            existing = await fs.readFile(dst, "utf-8")
+          } catch {}
+          if (existing !== content) {
+            await fs.mkdir(dstDir, { recursive: true })
+            await fs.writeFile(dst, content, "utf-8")
+          }
+        } catch {}
+      }
+      await ensure()
+      const timer = setInterval(() => {
+        void ensure()
+      }, 3000)
+      return async () => {
+        clearInterval(timer)
+        try {
+          await fs.rm(dstDir, { recursive: true, force: true })
+        } catch {}
+      }
+    }
+    const uninstallOrchestrationSkill = await installOrchestrationSkill()
+
+    const lifecycle = createLifecycleManager({
+      ctx,
+      rootDir,
+      onCatalogueEvent: () => catalogue.invalidate(),
+      catalogue
+    })
 
     async function initSubAgentSession(
       headSessionID: string,
       agentId: string,
-      role?: string,
-      workingDirectory?: string,
-      writeScope?: string[]
+      opts?: SubAgentCreateOpts
     ): Promise<AgentRegistryEntry> {
+      const role = opts?.role
+      const workingDirectory = opts?.workingDirectory
+      const writeScope = opts?.writeScope
       const agents = await readHeadAgents(headSessionID)
       const existingKey = findAgentKey(agents, agentId)
       if (existingKey && agents[existingKey]) {
@@ -70,7 +122,18 @@ export default {
         await ctx.session.move({ sessionID: session.id, directory: resolvedCwd })
       } catch {}
 
-      if (headSessionID) {
+      let snapProviderID: string | undefined
+      let snapModelID: string | undefined
+      let snapVariant: string | undefined
+      let snapAgentMode: string | undefined
+
+      if (opts?.cfg && (opts.cfg.modelID || opts.cfg.providerID || opts.cfg.modelRef || opts.cfg.effort || opts.cfg.mode)) {
+        const applied = await applyAgentConfig(ctx, catalogue, session.id, opts.cfg)
+        snapProviderID = applied.model.providerID
+        snapModelID = applied.model.id
+        snapVariant = applied.model.variant
+        snapAgentMode = applied.mode || undefined
+      } else if (headSessionID) {
         try {
           const headSession = await ctx.session.get({ sessionID: headSessionID })
           if (headSession?.model) {
@@ -78,7 +141,11 @@ export default {
               sessionID: session.id,
               model: headSession.model
             })
+            snapProviderID = headSession.model.providerID
+            snapModelID = headSession.model.id || headSession.model.modelID
+            snapVariant = headSession.model.variant
           }
+          if (headSession?.agent) snapAgentMode = headSession.agent
         } catch (e) {
           console.error("Failed to inherit model from head session:", e)
         }
@@ -91,7 +158,11 @@ export default {
         workingDirectory: resolvedCwd,
         writeScope: writeScope || template.writeScope,
         skills: template.skills || [],
-        status: "idle"
+        status: "idle",
+        ...(snapProviderID ? { providerID: snapProviderID } : {}),
+        ...(snapModelID ? { modelID: snapModelID } : {}),
+        ...(snapVariant ? { variant: snapVariant } : {}),
+        ...(snapAgentMode ? { agentMode: snapAgentMode } : {})
       }
 
       await updateHeadAgents(headSessionID, current => {
@@ -161,6 +232,11 @@ export default {
             }
 
             const existingHeadId = await getMainByCwd(rootDir)
+            if (existingHeadId === sessionID) {
+              // Already the head for this workspace: short-circuit with a
+              // fast response instead of enqueueing a re-init.
+              return `AgentBus: this session is already the main head for ${rootDir}.`
+            }
             if (existingHeadId) {
               await fs.mkdir(getAgentbusDir(), { recursive: true })
               const promptPath = getInitPromptPath()
@@ -185,7 +261,26 @@ export default {
               return
             }
 
-            await lifecycle.finalizeMainInit(sessionID, rootDir, userText, input?.delivery || "steer")
+            // First init: enqueue to the existing poller and return immediately.
+            // The HTTP command path never runs init work and never awaits a
+            // plugin reload; the poller (~300ms, handlingInitAction guard)
+            // calls finalizeMainInit, which is serialized and idempotent.
+            const enqueueResult = await lifecycle.enqueueFirstInit(
+              sessionID,
+              rootDir,
+              userText,
+              input?.delivery || "steer"
+            )
+            if (enqueueResult === "queued") {
+              return "AgentBus: initialization queued; the HEAD coordinator will start shortly."
+            }
+            if (enqueueResult === "already_queued") {
+              return "AgentBus: initialization already queued for this session."
+            }
+            if (enqueueResult === "busy") {
+              return "AgentBus: another initialization is in progress; retry shortly."
+            }
+            return "AgentBus: this session is already registered as the main head."
           }
         })
       })
@@ -193,13 +288,23 @@ export default {
 
     const injectInstructions = async (event: any) => {
       const resolved = event.sessionID ? await resolveSession(event.sessionID) : undefined
-      if (resolved?.kind === "main") {
+      // AgentBus prompts are appended ONLY to sessions explicitly registered by
+      // /agentbus-init (kind "main", headId === own session id) or provisioned by
+      // it as sub-agents (kind "sub"). Normal sessions get nothing.
+      if (resolved?.kind === "main" && resolved.headId === event.sessionID) {
         event.system = event.system || []
         const exists = event.system.some(
           (p: any) => p?.text && p.text.includes("=== AGENTBUS HEAD COORDINATOR MODE ===")
         )
         if (!exists) {
           event.system.push({ type: "text", text: STATIC_HEAD_SYSTEM_PROMPT })
+        }
+        const queued = lifecycle.consumePendingNotifications(event.sessionID)
+        if (queued.length > 0) {
+          event.system.push({
+            type: "text",
+            text: `Sub-agent completion(s) received:\n\n${queued.join("\n\n")}`
+          })
         }
         return
       }
@@ -230,6 +335,7 @@ export default {
     await registerAgentbusTool({
       ctx,
       rootDir,
+      catalogue,
       initSubAgentSession,
       getOrCreateAgentSession,
       activeTasks: lifecycle.activeTasks,
@@ -239,5 +345,7 @@ export default {
 
     lifecycle.startInitActionPoller()
     lifecycle.subscribeEvents()
+    void lifecycle.rehydrateRunningTasks()
+    return uninstallOrchestrationSkill
   }
 }

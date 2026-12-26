@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Model/provider/effort/mode control for sub-agents**:
+  - `configure` action: partially change any sub-agent's model/provider, effort level (model variant), and agent mode (`plan`/`build`/…); returns before→after.
+  - `create`/`send` accept `modelID`/`providerID`/`modelRef`/`effort`/`mode`; switches apply immediately and abort the action on failure.
+  - `list` now reports live model/provider, effort (variant), and agent mode per sub-agent; registry entries persist these as snapshots.
+- **Searchable cached catalogues** (`catalog.ts`): `models`, `modes`, and unified `commands` (slash commands + @-skills, custom/plugin entries included) actions with fuzzy keyword search, `limit`/`offset` paging, 60 s in-memory cache with event-driven invalidation and `refresh:true` bypass. Fetched over authenticated in-process HTTP with explicit location (plugin ctx list getters are truncated).
+- **File & skill attachments**: `send`/`command` accept `files` (paths, ≤20 MB, `file://` URIs — binary supported when the model accepts media input) and `skills` (@-skill attachments).
+- **Custom command sending**: `command` action sends slash commands or skill invocations to a sub-agent, monitored with completion/interruption notifications like `send`.
+- **Question relay**: sub-agent questions raised via the question tool are forwarded to MAIN as `status="question"` notifications; MAIN answers with `action='answer'`, and the sub-agent unblocks and continues the same task.
+- **Session operations**: `fork` (registers a new managed sub-agent), `export` (transcript JSON to disk, path + counts returned), and `compact` actions.
+
+### Fixed
+- `rename` now also updates the OpenCode session title (previously kept the old name forever).
+- Effort-only `configure` (no model fields) now resolves against the sub-agent's current model instead of erroring.
+
 ## [0.1.3] - 2026-10-30
 
 ### Fixed

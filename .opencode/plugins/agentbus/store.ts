@@ -38,6 +38,10 @@ export function getInitActionPath(): string {
   return path.join(getAgentbusDir(), "init_action.json")
 }
 
+export function getInitLockPath(): string {
+  return path.join(getAgentbusDir(), "init.lock")
+}
+
 let writeSeq = 0
 let indexLock: Promise<unknown> = Promise.resolve()
 const headLocks = new Map<string, Promise<unknown>>()
@@ -234,4 +238,116 @@ export function findAgentKey(agents: Record<string, AgentRegistryEntry>, agentId
   const lower = agentId.toLowerCase()
   if (agents[lower]) return lower
   return Object.keys(agents).find(k => k.toLowerCase() === lower || agents[k]?.id?.toLowerCase() === lower)
+}
+
+const EMPTY_LOCK_GRACE_MS = 2000
+
+const lockChains = new Map<string, Promise<unknown>>()
+
+async function readJsonFile<T>(filePath: string): Promise<T | null> {
+  try {
+    const raw = await fs.readFile(filePath, "utf-8")
+    return JSON.parse(raw) as T
+  } catch {
+    return null
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err: any) {
+    return err?.code === "EPERM"
+  }
+}
+
+async function readLockOwner(lockPath: string): Promise<number | null> {
+  try {
+    const parsed = JSON.parse(await fs.readFile(lockPath, "utf-8"))
+    return typeof parsed?.pid === "number" ? parsed.pid : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Cross-process, cross-instance mutex backed by an O_EXCL lock file plus an
+ * in-process promise chain. The lock file records the owner PID; a lock is
+ * only reclaimed when that PID is dead (or the file is empty/unparseable and
+ * older than the tiny write window), so a live init holding the lock is never
+ * stolen. Callers must keep critical sections short; init-action writes and
+ * finalization do. Question-form dedupe uses SQLite (see questionDedupe.ts).
+ */
+async function acquireFileLock<T>(lockPath: string, fn: () => Promise<T>, waitMs: number): Promise<T> {
+  await fs.mkdir(path.dirname(lockPath), { recursive: true })
+  const deadline = Date.now() + waitMs
+  for (;;) {
+    try {
+      const handle = await fs.open(lockPath, "wx")
+      try {
+        await handle.writeFile(JSON.stringify({ pid: process.pid, startedAt: Date.now() }))
+        return await fn()
+      } finally {
+        await handle.close()
+        await fs.unlink(lockPath).catch(() => {})
+      }
+    } catch (err: any) {
+      if (err?.code !== "EEXIST") throw err
+      const owner = await readLockOwner(lockPath)
+      let stale = false
+      if (owner === null) {
+        try {
+          const st = await fs.stat(lockPath)
+          stale = Date.now() - st.mtimeMs > EMPTY_LOCK_GRACE_MS
+        } catch {
+          stale = true
+        }
+      } else {
+        stale = !isPidAlive(owner)
+      }
+      if (stale) {
+        await fs.unlink(lockPath).catch(() => {})
+        continue
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for agentbus lock: ${lockPath}`)
+      }
+      await new Promise(r => setTimeout(r, 10 + Math.floor(Math.random() * 25)))
+    }
+  }
+}
+
+export function withFileLock<T>(
+  lockPath: string,
+  fn: () => Promise<T>,
+  waitMs = 3000
+): Promise<T> {
+  const prev = lockChains.get(lockPath) ?? Promise.resolve()
+  const next = prev.then(
+    () => acquireFileLock(lockPath, fn, waitMs),
+    () => acquireFileLock(lockPath, fn, waitMs)
+  )
+  lockChains.set(lockPath, next.catch(() => {}))
+  return next
+}
+
+export async function readInitAction(): Promise<InitActionPayload | null> {
+  return readJsonFile<InitActionPayload>(getInitActionPath())
+}
+
+/**
+ * Enqueue a first-init action atomically. Never clobbers a pending action for
+ * another session; returns "busy" in that case so the caller can retry.
+ */
+export async function enqueueFirstInitAction(
+  action: InitActionPayload
+): Promise<"queued" | "already_queued" | "busy"> {
+  return withFileLock(getInitActionPath() + ".lock", async () => {
+    const existing = await readInitAction()
+    if (existing?.newSessionId === action.newSessionId) return "already_queued"
+    if (existing && existing.newSessionId !== action.newSessionId) return "busy"
+    await atomicWriteJson(getInitActionPath(), action)
+    return "queued"
+  })
 }

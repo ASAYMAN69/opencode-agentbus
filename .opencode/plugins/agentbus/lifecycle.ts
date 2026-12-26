@@ -5,22 +5,69 @@ import {
   getHeadAgentsPath,
   getHeadDir,
   getInitActionPath,
+  getInitLockPath,
+  getMainByCwd,
+  enqueueFirstInitAction,
   normalizeDirPath,
   readHeadAgents,
   resolveSession,
   updateHeadAgents,
-  updateIndex
+  updateIndex,
+  withFileLock
 } from "./store.ts"
+import { FORM_CLAIM_TTL_MS, claimForm, releaseForm } from "./questionDedupe.ts"
 import type { ActiveTaskInfo, InitActionPayload } from "./types.ts"
 
 export interface LifecycleDeps {
   ctx: any
   rootDir: string
+  onCatalogueEvent?: () => void
+  catalogue?: { listForms: (sessionID: string) => Promise<any[]> }
 }
+
+const CATALOGUE_INVALIDATING_EVENTS = new Set([
+  "command.updated",
+  "skill.updated",
+  "model.updated",
+  "models-dev.refreshed",
+  "agent.updated",
+  "provider.updated"
+])
 
 export function createLifecycleManager(deps: LifecycleDeps) {
   const { ctx, rootDir } = deps
   const activeTasks = new Map<string, ActiveTaskInfo>()
+  const pendingNotifications = new Map<string, string[]>()
+
+  function enqueueNotification(mainSessionID: string, text: string): void {
+    const list = pendingNotifications.get(mainSessionID) || []
+    list.push(text)
+    pendingNotifications.set(mainSessionID, list)
+  }
+
+  function consumePendingNotifications(mainSessionID: string): string[] {
+    const list = pendingNotifications.get(mainSessionID)
+    if (!list || list.length === 0) return []
+    pendingNotifications.delete(mainSessionID)
+    return list
+  }
+
+  async function deliverMainNotification(mainSessionID: string, notification: string): Promise<void> {
+    if (!mainSessionID) return
+    try {
+      const sess = await ctx.session.get({ sessionID: mainSessionID })
+      const statusType = sess?.status?.type
+      if (statusType === "busy" || statusType === "running") {
+        enqueueNotification(mainSessionID, notification)
+        return
+      }
+    } catch {}
+
+    await ctx.session.synthetic({
+      sessionID: mainSessionID,
+      text: notification
+    })
+  }
 
   async function setAgentStatus(agentId: string, info: any, headSessionID?: string): Promise<void> {
     let targetHead = headSessionID
@@ -134,20 +181,11 @@ export function createLifecycleManager(deps: LifecycleDeps) {
           info.mainSessionID
         )
 
-        await ctx.session.synthetic({
-          sessionID: info.mainSessionID,
-          text: `Sub-agent '${info.agentId}' was interrupted during task '${info.task}'${result.reason ? ` (${result.reason})` : ""}.`
-        })
-
         if (info.mainSessionID) {
           const notification = `<agent id="${info.agentId}" task="${info.task}"${cwdAttr} status="interrupted">
 Task was interrupted before completion. Reason: ${result.reason || "Execution stopped."}
 </agent>`
-          await ctx.session.prompt({
-            sessionID: info.mainSessionID,
-            text: notification,
-            delivery: "queue"
-          })
+          await deliverMainNotification(info.mainSessionID, notification)
         }
       } else {
         await setAgentStatus(
@@ -160,11 +198,7 @@ Task was interrupted before completion. Reason: ${result.reason || "Execution st
           const notification = `<agent id="${info.agentId}" task="${info.task}"${cwdAttr}>
 ${result.summary}
 </agent>`
-          await ctx.session.prompt({
-            sessionID: info.mainSessionID,
-            text: notification,
-            delivery: "queue"
-          })
+          await deliverMainNotification(info.mainSessionID, notification)
         }
       }
     } catch (err) {
@@ -178,6 +212,61 @@ ${result.summary}
         sessionID: info.mainSessionID,
         text: `Sub-agent '${info.agentId}' was interrupted or failed during task '${info.task}'.`
       })
+    }
+  }
+
+  async function handleSubAgentQuestion(sid: string, form: any): Promise<void> {
+    if (!form?.id) return
+    // Only question-tool forms carry metadata.kind === "question". Forms created
+    // via the forms API (e.g. by MAIN) must not be relayed as sub-agent questions.
+    const kind = form?.metadata?.kind
+    if (kind !== "question" && form?.metadata !== undefined && form?.metadata !== null) return
+    const resolved = await resolveSession(sid)
+    if (!resolved || resolved.kind !== "sub") return
+    const agents = await readHeadAgents(resolved.headId)
+    const entry =
+      (agents[resolved.key]?.sessionID === sid ? agents[resolved.key] : undefined) ||
+      Object.values(agents).find(a => a.sessionID === sid)
+    if (!entry) return
+    const cwdAttr = entry.workingDirectory ? ` cwd="${entry.workingDirectory}"` : ""
+    const fields = Array.isArray(form.fields)
+      ? form.fields
+          .map((f: any) => {
+            const opts = Array.isArray(f.options) && f.options.length
+              ? `\n  options: ${f.options.map((o: any) => `${o.value} (${o.label})`).join(" | ")}`
+              : ""
+            return `- ${f.key} [${f.type || "string"}]${f.title ? `: ${f.title}` : ""}${f.description ? ` — ${f.description}` : ""}${opts}`
+          })
+          .join("\n")
+      : "(no fields)"
+    const notification = `<agent id="${entry.id}" task="${entry.task || "question"}"${cwdAttr} status="question" form="${form.id}">
+Sub-agent [${entry.id}] asked a question (via its question tool). Answer it with:
+  agentbus(action="answer", agent="${entry.id}", answers={"<fieldKey>": <value>, ...})
+Fields:
+${fields}
+</agent>`
+    // Shared claim: every plugin instance and reload in the machine contends for
+    // the same (sid, form_id) row in agentbus.db via a transactional
+    // INSERT OR IGNORE, so only one scope delivers this form even when several
+    // lifecycle managers are live (global copy, project copy, reload leftovers).
+    // The claim is the single delivery decision.
+    let claimedAt: number | null
+    try {
+      claimedAt = await claimForm(sid, form.id, FORM_CLAIM_TTL_MS)
+    } catch (err) {
+      console.error("Failed to claim form dedupe key:", err)
+      return
+    }
+    if (claimedAt === null) return
+    try {
+      await deliverMainNotification(resolved.headId, notification)
+    } catch (err) {
+      console.error("Failed to deliver sub-agent question notification:", err)
+      try {
+        await releaseForm(sid, form.id, claimedAt)
+      } catch (releaseErr) {
+        console.error("Failed to release form dedupe claim:", releaseErr)
+      }
     }
   }
 
@@ -258,50 +347,90 @@ ${result.summary}
     })
   }
 
+  /**
+   * Enqueue first-init work for the poller instead of running it on the HTTP
+   * command path. Returns immediately; the poller (~300ms) calls
+   * finalizeMainInit with its existing handlingInitAction guard.
+   */
+  async function enqueueFirstInit(
+    sessionID: string,
+    workingDirectory: string,
+    userText: string,
+    delivery: string
+  ): Promise<"queued" | "already_queued" | "busy" | "already_registered"> {
+    const existingHeadId = await getMainByCwd(workingDirectory)
+    if (existingHeadId === sessionID) return "already_registered"
+    try {
+      return await enqueueFirstInitAction({
+        action: "first_init",
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        newSessionId: sessionID,
+        workingDirectory,
+        userText,
+        delivery
+      })
+    } catch (err) {
+      console.error("Failed to enqueue first init:", err)
+      return "busy"
+    }
+  }
+
   async function finalizeMainInit(
     sessionID: string,
     workingDirectory: string,
     userText: string,
     delivery: string
   ): Promise<void> {
-    const headDir = getHeadDir(sessionID)
-    await fs.mkdir(headDir, { recursive: true })
-    const agentsPath = getHeadAgentsPath(sessionID)
-    try {
-      await fs.access(agentsPath)
-    } catch {
-      try {
-        await fs.writeFile(agentsPath, "{}", "utf-8")
-      } catch {}
-    }
+    // Serialize initialization across plugin instances/reloads (the index is
+    // shared) and no-op when this session is already the main head for the cwd,
+    // so a duplicate/retried init can never double-register or double-prompt.
+    await withFileLock(
+      getInitLockPath(),
+      async () => {
+        const existingHeadId = await getMainByCwd(workingDirectory)
+        if (existingHeadId === sessionID) return
 
-    const normCwd = normalizeDirPath(workingDirectory)
-    await updateIndex(idx => {
-      for (const [cwd, hid] of Object.entries(idx.byCwd)) {
-        if (cwd === normCwd || hid === sessionID) delete idx.byCwd[cwd]
-      }
-      idx.byCwd[normCwd] = sessionID
-      idx.bySession[sessionID] = { kind: "main", headId: sessionID, cwd: normCwd }
-      return idx
-    })
+        const headDir = getHeadDir(sessionID)
+        await fs.mkdir(headDir, { recursive: true })
+        const agentsPath = getHeadAgentsPath(sessionID)
+        try {
+          await fs.access(agentsPath)
+        } catch {
+          try {
+            await fs.writeFile(agentsPath, "{}", "utf-8")
+          } catch {}
+        }
 
-    try {
-      const dirName = path.basename(workingDirectory) || workingDirectory
-      await ctx.session.update({ sessionID, title: `MAIN | ${dirName}` })
-    } catch {}
+        const normCwd = normalizeDirPath(workingDirectory)
+        await updateIndex(idx => {
+          for (const [cwd, hid] of Object.entries(idx.byCwd)) {
+            if (cwd === normCwd || hid === sessionID) delete idx.byCwd[cwd]
+          }
+          idx.byCwd[normCwd] = sessionID
+          idx.bySession[sessionID] = { kind: "main", headId: sessionID, cwd: normCwd }
+          return idx
+        })
 
-    if (userText) {
-      await ctx.session.prompt({
-        sessionID,
-        text: userText,
-        delivery: delivery || "steer"
-      })
-    } else {
-      await ctx.session.synthetic({
-        sessionID,
-        text: "AgentBus initialized. This session is now the HEAD coordinator agent."
-      })
-    }
+        try {
+          const dirName = path.basename(workingDirectory) || workingDirectory
+          await ctx.session.update({ sessionID, title: `MAIN | ${dirName}` })
+        } catch {}
+
+        if (userText) {
+          await ctx.session.prompt({
+            sessionID,
+            text: userText,
+            delivery: delivery || "steer"
+          })
+        } else {
+          await ctx.session.synthetic({
+            sessionID,
+            text: "AgentBus initialized. This session is now the HEAD coordinator agent."
+          })
+        }
+      },
+      60_000
+    )
   }
 
   function startInitActionPoller(): void {
@@ -371,6 +500,13 @@ ${result.summary}
             act.userText || "",
             act.delivery || "steer"
           )
+        } else if (act?.action === "first_init" && act?.newSessionId) {
+          await finalizeMainInit(
+            act.newSessionId,
+            act.workingDirectory || rootDir,
+            act.userText || "",
+            act.delivery || "steer"
+          )
         } else if (act?.action === "sync_dir" && act?.sessionID && act?.directory) {
           const resolved = await resolveSession(act.sessionID)
           if (resolved?.kind === "main") {
@@ -393,6 +529,18 @@ ${result.summary}
     ;(async () => {
       try {
         for await (const event of ctx.event.subscribe({ signal: abortCtrl.signal })) {
+          if (event?.type && CATALOGUE_INVALIDATING_EVENTS.has(event.type)) {
+            try {
+              deps.onCatalogueEvent?.()
+            } catch {}
+          }
+          if (event?.type === "form.created") {
+            const formData = (event as any).data?.form
+            const formSid = formData?.sessionID || (event as any).data?.sessionID
+            if (formSid && formData) {
+              void handleSubAgentQuestion(formSid, formData)
+            }
+          }
           if (event.type === "session.idle" || event.type === "session.status") {
             const sid = (event as any).sessionID || (event as any).data?.sessionID || (event as any).data?.id
             const statusType = (event as any).data?.status?.type || (event as any).status?.type
@@ -408,6 +556,33 @@ ${result.summary}
             } else if (sid && activeTasks.has(sid)) {
               const info = activeTasks.get(sid)!
               await handleSubAgentFinished(sid, info)
+            } else if (sid && (event.type === "session.idle" || statusType === "idle")) {
+              const resolved = await resolveSession(sid)
+              if (resolved?.kind === "sub") {
+                const localHeadId = await getMainByCwd(rootDir)
+                if (localHeadId && resolved.headId === localHeadId) {
+                  const agents = await readHeadAgents(resolved.headId)
+                  const subEntry = agents[resolved.key] || Object.values(agents).find(a => a.sessionID === sid)
+                  if (subEntry?.status === "running") {
+                    const info: ActiveTaskInfo = {
+                      mainSessionID: resolved.headId,
+                      agentId: subEntry.id,
+                      task: subEntry.task || "resumed-task"
+                    }
+                    activeTasks.set(sid, info)
+                    await handleSubAgentFinished(sid, info)
+                  }
+                }
+              }
+              const queued = resolved?.kind === "main" ? consumePendingNotifications(sid) : []
+              if (queued.length > 0) {
+                try {
+                  await ctx.session.synthetic({
+                    sessionID: sid,
+                    text: queued.join("\n\n")
+                  })
+                } catch {}
+              }
             }
           } else if (event.type === "session.updated" || event.type === "session.next.moved") {
             const sid = (event as any).data?.sessionID || (event as any).data?.info?.id || (event as any).sessionID
@@ -452,10 +627,52 @@ ${result.summary}
     })()
   }
 
+  async function rehydrateRunningTasks(): Promise<void> {
+    try {
+      const localHeadId = await getMainByCwd(rootDir)
+      if (!localHeadId) return
+
+      const agents = await readHeadAgents(localHeadId)
+      for (const entry of Object.values(agents)) {
+        if (!entry?.sessionID || entry.status !== "running") continue
+        if (activeTasks.has(entry.sessionID)) continue
+
+        const taskInfo: ActiveTaskInfo = {
+          mainSessionID: localHeadId,
+          agentId: entry.id,
+          task: entry.task || "resumed-task"
+        }
+        activeTasks.set(entry.sessionID, taskInfo)
+
+        let isStillBusy = false
+        try {
+          const sess = await ctx.session.get({ sessionID: entry.sessionID })
+          const statusType = sess?.status?.type
+          isStillBusy = statusType === "busy" || statusType === "running"
+        } catch {}
+
+        if (isStillBusy) {
+          void (async () => {
+            try {
+              await ctx.session.wait({ sessionID: entry.sessionID })
+            } catch {}
+            await handleSubAgentFinished(entry.sessionID, taskInfo)
+          })()
+        } else {
+          void handleSubAgentFinished(entry.sessionID, taskInfo)
+        }
+      }
+    } catch {}
+  }
+
   return {
     activeTasks,
+    consumePendingNotifications,
+    enqueueFirstInit,
+    rehydrateRunningTasks,
     setAgentStatus,
     handleSubAgentFinished,
+    handleSubAgentQuestion,
     finalizeMainInit,
     startInitActionPoller,
     subscribeEvents
